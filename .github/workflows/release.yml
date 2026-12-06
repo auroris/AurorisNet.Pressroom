@@ -77,6 +77,10 @@ jobs:
     needs: version
     runs-on: windows-2025
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # Lets the signing step sign in to Azure with the run's GitHub token.
+      id-token: write
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
       PLAYWRIGHT_VERSION: ${{ needs.version.outputs.playwright }}
@@ -114,7 +118,7 @@ jobs:
         if: ${{ inputs.test }}
         run: dotnet test --solution Pressroom.slnx -c Release --no-build --no-restore
 
-      - name: Publish and verify the framework-dependent package
+      - name: Publish and verify the framework-dependent payload
         run: |
           dotnet publish src/Pressroom.Server/Pressroom.Server.csproj -c Release --no-restore `
             -p:PublishProfile=IisFolder "-p:Version=$env:RELEASE_VERSION" `
@@ -122,6 +126,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Publish failed for IisFolder.' }
           $manifest = Get-Content artifacts/publish/IisFolder/release-manifest.json -Raw | ConvertFrom-Json
           if ($manifest.playwrightVersion -ne $env:PLAYWRIGHT_VERSION) { throw "Expected pinned Playwright $env:PLAYWRIGHT_VERSION; packaged $($manifest.playwrightVersion)." }
+
+      # Signs Pressroom's own binaries before the ZIP is made from them. Azure trusts the main branch alone, so a dry
+      # run from another branch packages them unsigned.
+      - name: Sign the Pressroom binaries
+        if: github.ref == 'refs/heads/main'
+        uses: auroris/AurorisNet.Build/actions/sign@main
+        with:
+          files: |
+            artifacts/publish/IisFolder/Pressroom.Server.exe
+            artifacts/publish/IisFolder/Pressroom.*.dll
+          client-id: ${{ vars.SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.SIGNING_TENANT_ID }}
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          account: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile: ${{ vars.SIGNING_CERTIFICATE_PROFILE }}
+
+      # A signature changes a file's bytes, so the manifest takes the signed files' sizes and hashes.
+      - name: Record the signed files in the release manifest
+        if: github.ref == 'refs/heads/main'
+        run: ./build/Update-ReleaseManifest.ps1 -PublishDirectory artifacts/publish/IisFolder -Files 'Pressroom.Server.exe', 'Pressroom.*.dll'
+
+      - name: Package the framework-dependent ZIP
+        run: |
           ./build/Package-Pressroom.ps1 -PublishDirectory artifacts/publish/IisFolder `
             -OutputDirectory artifacts/release -Version $env:RELEASE_VERSION -Variant framework-dependent
 
