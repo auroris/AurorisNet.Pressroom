@@ -94,7 +94,7 @@ jobs:
           output-file: artifacts/pressroom-linux.spdx.json
           upload-release-assets: false
       - name: Reject critical vulnerabilities
-        uses: aquasecurity/trivy-action@38b337fff0a2f984d5be173c99e3f633438167ec
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78
         with:
           image-ref: ${{ env.IMAGE }}:${{ inputs.version }}-linux
           severity: CRITICAL
