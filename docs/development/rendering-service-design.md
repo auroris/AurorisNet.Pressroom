@@ -75,9 +75,9 @@ from costing memory or a browser context.
 - **Fonts.** After the load, the packaged `@font-face` rules are added with a script evaluation.
   Playwright's `AddStyleTag` waits for a load event that Chromium suppresses while scripts are
   off.
-- **Templates.** Chromium prints header and footer templates as separate documents, so each
-  template gets the resource policy and `script-src 'none'` in a `<meta>` element in front of
-  the caller's markup.
+- **Templates.** Chromium disables JavaScript in its print header and footer views. It inserts
+  template markup into the body using `innerHTML`, where the prefixed CSP `<meta>` element
+  cannot enforce the policy. The renderer also keeps these views offline.
 - **Output.** `PdfAsync` writes no file. PdfPig counts the pages of the PDF in memory.
 
 Request routing does not stop WebRTC. The connection allowlist does, and Chromium must support

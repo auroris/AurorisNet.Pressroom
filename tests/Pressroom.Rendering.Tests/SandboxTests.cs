@@ -307,6 +307,28 @@ public sealed class SandboxTests(BrowserFixture fixture) : IClassFixture<Browser
     }
 
     [BrowserFact]
+    public async Task PrintTemplatesKeepScriptsDisabled()
+    {
+        const string template = """
+            <div style="font-size:10px">STATIC_TEMPLATE</div>
+            <script>document.body.textContent = 'SCRIPT_RAN'</script>
+            <iframe style="width:180px;height:36px;border:0"
+                src="data:text/html,%3Cscript%3Edocument.write('FRAME_RAN')%3C/script%3E"></iframe>
+            """;
+        var result = await fixture.RenderAsync("<p>PRINT_BODY</p>", new()
+        {
+            DisplayHeaderFooter = true,
+            HeaderTemplate = template,
+            FooterTemplate = template,
+            Margins = new() { Top = "1in", Bottom = "1in", Left = "1in", Right = "1in" }
+        });
+        var text = PdfText(result.Pdf);
+        Assert.Contains("STATIC_TEMPLATE", text);
+        Assert.DoesNotContain("SCRIPT_RAN", text);
+        Assert.DoesNotContain("FRAME_RAN", text);
+    }
+
+    [BrowserFact]
     public async Task PrintTemplatesCannotFetchExternalResources()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
