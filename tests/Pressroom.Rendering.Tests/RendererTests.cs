@@ -23,6 +23,7 @@ public sealed class RendererUnitTests
     [InlineData("<!-- <base href='https://example.com'> --><p>Static</p>", false)]
     [InlineData("<script>const x = '<base href=\"https://example.com\">';</script>", false)]
     [InlineData("<head><base\nhref='https://example.com'></head>", true)]
+    [InlineData("<noscript><base href='https://example.com'></noscript>", true)]
     public void BaseValidationParsesHtmlInsteadOfMatchingText(string html, bool expected)
         => Assert.Equal(expected, DocumentValidator.HasBaseElement(html));
 
