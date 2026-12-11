@@ -143,10 +143,7 @@ executable's path.
 
 An application that references `Pressroom.Rendering` gets a renderer with these effects:
 
-- `BrowserRenderer` sets `TEMP`, `TMP` and `TMPDIR` for the whole process to its instance folder
-  under `<StateRoot>/temp`, so the driver and Chromium write their temporary files there. Every
-  later `Path.GetTempPath()` in the process returns that folder, and `StopAsync` deletes it. It
-  also sets `PLAYWRIGHT_BROWSERS_PATH` and `PLAYWRIGHT_NODEJS_PATH`.
+- Chromium receives a private temporary directory under `<StateRoot>/temp` through its launch environment. Playwright writes render artifacts there and manages its temporary browser profile. The renderer selects the packaged headless shell by path.
 - The application folder must hold the `.playwright` driver, the browser folder and the font
   manifest, as a published server does.
 - A renderer starts once. Create a new instance to start again.

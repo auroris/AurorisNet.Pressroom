@@ -19,7 +19,7 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
     private readonly string _root = Path.Combine(ServerConfiguration.ResolveStateRoot(paths.Value), "jobs");
     private readonly object _sync = new();
     private readonly Dictionary<string, StoredJob> _jobs = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _downloads = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _downloads = new(StringComparer.Ordinal);
     private FileStream? _instanceLock;
     private long _nextSequence;
     private DateTimeOffset Now => time.GetUtcNow();
@@ -224,7 +224,7 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
             Save(stored with { Job = stored.Job with { Status = JobStatus.Cancelled, CompletedUtc = Now, ExpiresUtc = Now + _settings.ResultRetention,
                 Error = null }, RequestExpiresUtc = null });
             RemoveFile(id, "request.json");
-            if (!_downloads.Contains(id)) RemoveFile(id, "result.pdf");
+            if (!_downloads.ContainsKey(id)) RemoveFile(id, "result.pdf");
             return true;
         }
     }
@@ -235,13 +235,12 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
         {
             Sweep();
             if (!_jobs.TryGetValue(id, out var stored) || stored.Owner != owner || stored.Job.Status != JobStatus.Succeeded
-                || stored.Job.Printer is not null || !_downloads.Add(id)) return null;
-            try
-            {
-                var stream = new FileStream(FilePath(id, "result.pdf"), FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous);
-                return new(stored.Job, stream, () => ReleaseDownload(id));
-            }
-            catch { _downloads.Remove(id); throw; }
+                || stored.Job.Printer is not null) return null;
+            var readers = _downloads.GetValueOrDefault(id);
+            if (_settings.DeleteResultOnDownload && readers > 0) return null;
+            var stream = new FileStream(FilePath(id, "result.pdf"), FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous);
+            _downloads[id] = readers + 1;
+            return new(stored.Job, stream, () => ReleaseDownload(id));
         }
     }
 
@@ -249,6 +248,7 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
     {
         lock (_sync)
         {
+            if (--_downloads[id] > 0) return;
             _downloads.Remove(id);
             if (_jobs.TryGetValue(id, out var job) && job.Job.Status is JobStatus.Expired or JobStatus.Cancelled) RemoveFile(id, "result.pdf");
         }
@@ -272,7 +272,7 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
                 // leave that job as it is for the next sweep and carry on with the others.
                 try
                 {
-                    if (stored.RemoveUtc <= Now && !_downloads.Contains(id))
+                    if (stored.RemoveUtc <= Now && !_downloads.ContainsKey(id))
                     {
                         DeleteJobDirectory(id);
                         _jobs.Remove(id);
@@ -294,7 +294,7 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
         Save(stored with { Job = stored.Job with { Status = JobStatus.Expired, CompletedUtc = stored.Job.CompletedUtc ?? Now,
             Error = new(410, "Job expired", detail, code, false), ExpiresUtc = Now }, RemoveUtc = Now + _settings.ResultRetention });
         RemoveFile(stored.Job.Id, "request.json");
-        if (!_downloads.Contains(stored.Job.Id)) RemoveFile(stored.Job.Id, "result.pdf");
+        if (!_downloads.ContainsKey(stored.Job.Id)) RemoveFile(stored.Job.Id, "result.pdf");
     }
 
     private void DeleteJobDirectory(string id)

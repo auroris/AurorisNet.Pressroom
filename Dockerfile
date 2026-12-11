@@ -25,8 +25,8 @@ COPY artifacts/container-publish/ /payload/
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 # Pinned Playwright 1.65.0 Chromium shared libraries and libatomic1 (as above); no SDK, installer,
 # or apt cache.
-# The image runs dotnet directly; run it with an init (Compose init: true, docker run --init).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# tini forwards termination to the service and reaps orphaned Chromium processes.
+RUN apt-get update && apt-get install -y --no-install-recommends tini \
     libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 \
     libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
     libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
@@ -44,5 +44,5 @@ USER 10001:10001
 EXPOSE 8080
 ENV ASPNETCORE_URLS=http://+:8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 CMD curl -fsS http://localhost:8080/v1/health || exit 1
-ENTRYPOINT ["dotnet", "Pressroom.Server.dll"]
+ENTRYPOINT ["/usr/bin/tini", "--", "dotnet", "Pressroom.Server.dll"]
 CMD ["--config", "/etc/pressroom/pressroom.settings.json"]

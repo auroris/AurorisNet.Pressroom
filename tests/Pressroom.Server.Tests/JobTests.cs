@@ -269,6 +269,31 @@ public sealed class JobStoreTests : IDisposable
         Assert.DoesNotContain("\"disposition\"", JsonSerializer.Serialize(restored.Get("key:a", completed), JsonDefaults.Options));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Downloads_share_retained_results_and_release_storage_after_the_last_reader(bool deleteAfterDownload)
+    {
+        _settings.DeleteResultOnDownload = deleteAfterDownload;
+        using var store = Store();
+        store.Initialize();
+        var id = store.Submit("owner", Request(), null).Id;
+        store.Start(id);
+        store.Succeed(id, FakeRenderer.Output, 1, null);
+        using var first = store.OpenResult("owner", id);
+        Assert.NotNull(first);
+        using var second = store.OpenResult("owner", id);
+        Assert.Equal(deleteAfterDownload, second is null);
+        _clock.Advance(_settings.ResultRetention);
+        store.Sweep();
+        var file = Path.Combine(_root, "jobs", id, "result.pdf");
+        Assert.True(File.Exists(file));
+        first.Dispose();
+        Assert.Equal(!deleteAfterDownload, File.Exists(file));
+        second?.Dispose();
+        Assert.False(File.Exists(file));
+    }
+
     [Fact]
     public void RestartRecoversQueuedAndMarksInFlightInterrupted()
     {

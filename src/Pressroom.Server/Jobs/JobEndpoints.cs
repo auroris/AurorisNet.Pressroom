@@ -105,7 +105,7 @@ public static class JobEndpoints
         return job with { Links = new(path, path + "/result") };
     }
 
-    private static async Task DownloadAsync(HttpContext context, string id, IJobStore store)
+    private static async Task DownloadAsync(HttpContext context, string id, IJobStore store, IOptions<JobsSettings> settings)
     {
         var owner = await OwnerAsync(context);
         var job = JobValidation.IsId(id) ? store.Get(owner, id) : null;
@@ -127,12 +127,16 @@ public static class JobEndpoints
             await Problems.WriteAsync(context, 409, "Result is already being downloaded");
             return;
         }
+        using var deadline = new CancellationTokenSource(settings.Value.MaxDownloadDuration);
+        using var abort = deadline.Token.Register(context.Abort);
+        var disconnected = context.RequestAborted;
         context.Response.Headers["X-Render-Pages"] = job.PageCount?.ToString(CultureInfo.InvariantCulture);
         context.Response.Headers["X-Render-Duration-Ms"] = job.DurationMs?.ToString(CultureInfo.InvariantCulture);
         await Results.Stream(download.Stream, "application/pdf", fileDownloadName: job.FileName,
             enableRangeProcessing: false).ExecuteAsync(context);
         await context.Response.CompleteAsync();
-        context.RequestAborted.ThrowIfCancellationRequested();
+        deadline.Token.ThrowIfCancellationRequested();
+        disconnected.ThrowIfCancellationRequested();
         store.CompleteDownload(id);
     }
 

@@ -107,7 +107,7 @@ Compose publishes the API on `127.0.0.1:8080` only. Put an HTTPS reverse proxy o
 remote clients. The same isolated container with `docker run`:
 
 ```sh
-docker run -d --name pressroom --init -p 127.0.0.1:8080:8080 \
+docker run -d --name pressroom -p 127.0.0.1:8080:8080 \
   --network pressroom-egress-blocked --dns 127.0.0.1 \
   --read-only --user 10001:10001 --cap-drop ALL \
   --security-opt no-new-privileges \
@@ -119,9 +119,7 @@ docker run -d --name pressroom --init -p 127.0.0.1:8080:8080 \
   ghcr.io/auroris/pressroom:<version>
 ```
 
-- **Keep `init: true` in Compose, or `--init` with `docker run`.** Docker's init then runs as
-  PID 1. It passes SIGTERM to the service, so Pressroom shuts down in order, and it reaps
-  Chromium helper processes that lose their parent.
+- The image starts `tini` as PID 1. It passes SIGTERM to Pressroom and reaps orphaned Chromium processes.
 - **Stop timeout.** Keep it above `Render:ShutdownTimeoutMs` plus 5 seconds. The examples use 45
   seconds for the default of 30.
 - **Health.** Probe `/v1/health`. It stays 200 while the render queue or the job queue is full.
@@ -153,9 +151,6 @@ been run on a cluster.
 - Install `pressroom-seccomp.json` as `seccomp/pressroom.json` under the kubelet root of each
   node.
 - An `emptyDir` volume lasts as long as its Pod. Replacing the Pod removes its jobs and results.
-- Kubernetes has no equivalent of `init: true`, so the service is PID 1 in its Pod. To reap
-  Chromium processes that lose their parent, set `shareProcessNamespace: true`, or build an image
-  whose entry point is a small init such as `tini`.
 
 ## Windows containers
 

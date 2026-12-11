@@ -165,6 +165,7 @@ that opens the same job folder fails. Durations are written as `hh:mm:ss` or `d.
 | `Jobs:ResultRetention` | `01:00:00` | How long a finished job and its PDF stay. An expired job's record stays for the same time again. |
 | `Jobs:RequestRetention` | `01:00:00` | How long the HTML of a failed job stays, up to the job's expiry. |
 | `Jobs:MaxStoredBytes` | `2147483648` | The storage budget, 2 GiB by default, from 1 MiB to 1 TiB. It counts stored HTML and PDFs plus 16 KiB for each job. |
+| `Jobs:MaxDownloadDuration` | `00:05:00` | Maximum duration of one result download. An interrupted transfer can be retried within retention. |
 | `Jobs:DeleteResultOnDownload` | `false` | Expires a job after its PDF has been downloaded once in full. |
 
 The three durations must be between one second and 30 days.

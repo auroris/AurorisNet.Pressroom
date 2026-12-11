@@ -13,6 +13,7 @@ public sealed class JobsSettings
     public TimeSpan ResultRetention { get; set; } = TimeSpan.FromHours(1);
     public TimeSpan RequestRetention { get; set; } = TimeSpan.FromHours(1);
     public long MaxStoredBytes { get; set; } = 2L * 1024 * 1024 * 1024;
+    public TimeSpan MaxDownloadDuration { get; set; } = TimeSpan.FromMinutes(5);
     public bool DeleteResultOnDownload { get; set; }
 
     public void Validate(RenderSettings render)
@@ -24,6 +25,8 @@ public sealed class JobsSettings
             throw new InvalidOperationException("Jobs queue limits must be positive; MaxQueuedPerKey must not exceed MaxQueued (at most 100000).");
         if (MaxStoredBytes < 1024 * 1024 || MaxStoredBytes > 1024L * 1024 * 1024 * 1024)
             throw new InvalidOperationException("Jobs:MaxStoredBytes must be between 1 MiB and 1 TiB.");
+        if (MaxDownloadDuration < TimeSpan.FromSeconds(1) || MaxDownloadDuration > TimeSpan.FromDays(1))
+            throw new InvalidOperationException("Jobs:MaxDownloadDuration must be between one second and one day.");
         foreach (var duration in new[] { MaxQueueAge, ResultRetention, RequestRetention })
             if (duration < TimeSpan.FromSeconds(1) || duration > TimeSpan.FromDays(30))
                 throw new InvalidOperationException("Jobs queue age and retention must be between one second and 30 days.");

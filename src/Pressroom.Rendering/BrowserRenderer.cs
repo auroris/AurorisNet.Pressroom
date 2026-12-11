@@ -41,7 +41,8 @@ public sealed class BrowserRenderer : IHtmlRenderer, IHostedService, IDisposable
     private int _active, _queued, _sinceRestart;
     private long _completed;
     private DateTimeOffset? _lastRestart;
-    private string? _instanceDirectory, _nodePath;
+    private string? _instanceDirectory, _nodePath, _chromiumPath;
+    private Dictionary<string, string>? _browserEnvironment;
 
     public BrowserRenderer(IOptions<RenderSettings> settings, IOptions<PathsSettings> paths,
         IOptions<FontsSettings> fonts, ILogger<BrowserRenderer> logger)
@@ -504,9 +505,10 @@ public sealed class BrowserRenderer : IHtmlRenderer, IHostedService, IDisposable
                 {
                     Headless = true,
                     ChromiumSandbox = _settings.ChromiumSandbox,
-                    ExecutablePath = string.IsNullOrWhiteSpace(_settings.ChromiumPath) ? null : RuntimePaths.ResolveApplicationPath(_settings.ChromiumPath),
+                    ExecutablePath = _chromiumPath,
+                    ArtifactsDir = _instanceDirectory,
+                    Env = _browserEnvironment,
                     Timeout = _settings.MaxTimeoutMs
-                    // No Channel: the packaged default is Chromium headless shell.
                 }), token);
             }
             catch (PlaywrightException) when (OperatingSystem.IsLinux() && _settings.ChromiumSandbox)
@@ -690,20 +692,20 @@ public sealed class BrowserRenderer : IHtmlRenderer, IHostedService, IDisposable
             throw new InvalidOperationException("The packaged browsers directory is missing. Publish Pressroom with its Visual Studio IIS folder profile to include Chromium.");
         var nodeRelative = OperatingSystem.IsWindows() ? ".playwright/node/win32_x64/node.exe" : ".playwright/node/linux-x64/node";
         _nodePath = RuntimePaths.ResolveApplicationPath(nodeRelative);
+        var nodeOverride = Environment.GetEnvironmentVariable("PLAYWRIGHT_NODEJS_PATH");
+        if (!string.IsNullOrEmpty(nodeOverride) && !Path.GetFullPath(nodeOverride).Equals(_nodePath,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            throw new InvalidOperationException("PLAYWRIGHT_NODEJS_PATH must identify the packaged Playwright driver when supplied.");
         if (!File.Exists(_nodePath) || !File.Exists(RuntimePaths.ResolveApplicationPath(".playwright/package/cli.js")))
             throw new InvalidOperationException("The private Playwright driver is missing. Copy the complete published directory, including .playwright.");
-        Environment.SetEnvironmentVariable("PLAYWRIGHT_BROWSERS_PATH", browsers);
-        Environment.SetEnvironmentVariable("PLAYWRIGHT_NODEJS_PATH", _nodePath);
-        // Deliberately process-wide: the driver and Chromium inherit this environment, so their
-        // temporary files land in this instance's private directory under StateRoot rather than a
-        // shared system temp. The effect is not scoped to the renderer. Every later Path.GetTempPath()
-        // in this process, including other libraries in an in-process host, resolves here, and
-        // StopAsync (or a failed start) deletes the directory recursively without restoring the
-        // previous values. Hosts that need their own temporary files must not rely on TEMP/TMP/TMPDIR
-        // after starting a renderer, and a second renderer in one process redirects them again.
-        Environment.SetEnvironmentVariable("TEMP", _instanceDirectory);
-        Environment.SetEnvironmentVariable("TMP", _instanceDirectory);
-        Environment.SetEnvironmentVariable("TMPDIR", _instanceDirectory);
+        var shell = OperatingSystem.IsWindows() ? "chrome-headless-shell.exe" : "chrome-headless-shell";
+        _chromiumPath = string.IsNullOrWhiteSpace(_settings.ChromiumPath)
+            ? Directory.EnumerateFiles(browsers, shell, SearchOption.AllDirectories).Single()
+            : RuntimePaths.ResolveApplicationPath(_settings.ChromiumPath);
+        _browserEnvironment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!,
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        foreach (var name in new[] { "TEMP", "TMP", "TMPDIR" }) _browserEnvironment[name] = _instanceDirectory;
     }
 
     private void DeleteInstanceDirectory()

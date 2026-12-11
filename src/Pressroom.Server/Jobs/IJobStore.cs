@@ -30,5 +30,11 @@ public sealed class JobDownload(RenderJob job, Stream stream, Action released) :
 {
     public RenderJob Job { get; } = job;
     public Stream Stream { get; } = stream;
-    public void Dispose() { try { Stream.Dispose(); } finally { released(); } }
+    private Action? _release = released;
+    public void Dispose()
+    {
+        var release = Interlocked.Exchange(ref _release, null);
+        if (release is null) return;
+        try { Stream.Dispose(); } finally { release(); }
+    }
 }

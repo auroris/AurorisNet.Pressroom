@@ -129,7 +129,7 @@ public sealed class BrowserFixture : IAsyncLifetime
         if (!Enabled) return;
         await Renderer.StopAsync(CancellationToken.None);
         Renderer.Dispose();
-        foreach (var pair in _originalEnvironment) Environment.SetEnvironmentVariable(pair.Key, pair.Value);
+        foreach (var pair in _originalEnvironment) Assert.Equal(pair.Value, Environment.GetEnvironmentVariable(pair.Key));
         if (Directory.Exists(_stateRoot)) Directory.Delete(_stateRoot, true);
     }
 }
