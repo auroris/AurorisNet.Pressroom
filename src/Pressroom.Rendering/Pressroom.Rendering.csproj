@@ -7,8 +7,8 @@
     <InternalsVisibleTo Include="Pressroom.Rendering.Tests" />
     <ProjectReference Include="../Pressroom.Contracts/Pressroom.Contracts.csproj" />
     <PackageReference Include="Microsoft.Playwright" Version="$(PressroomPlaywrightVersion)" />
-    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
-    <PackageReference Include="Microsoft.Extensions.Options" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Extensions.Options" Version="10.0.16" />
     <PackageReference Include="AngleSharp" Version="1.11.1" />
     <PackageReference Include="PdfPig" Version="0.1.16" />
   </ItemGroup>
