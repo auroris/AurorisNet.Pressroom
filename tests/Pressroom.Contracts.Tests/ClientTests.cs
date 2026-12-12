@@ -138,6 +138,16 @@ public sealed class ClientTests
     }
 
     [Fact]
+    public async Task PrinterDiscoveryRejectsOversizedResponses()
+    {
+        using var http = CreateClient((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(new byte[1024 * 1024 + 1])
+        }));
+        await Assert.ThrowsAsync<HttpRequestException>(() => new PressroomClient(http).ListPrintersAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task UnreadyServiceIsFalseForCallerOwnedFallback()
     {
         using var http = CreateClient((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));

@@ -114,9 +114,40 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
         return new PressroomException(response.StatusCode, title ?? "Pressroom rejected the render request.", detail, validationErrors, retryAfter) { Code = code, Retryable = retryable };
     }
 
+    private const string HealthPath = "v1/health";
+    private const string PrintersPath = "v1/printers";
+
+    /// <summary>Checks readiness and, when requested, printer access without downloading response bodies.</summary>
+    public async Task<HttpStatusCode> ProbeAsync(bool checkPrinters, CancellationToken cancellationToken = default)
+    {
+        using var health = await httpClient.GetAsync(HealthPath, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        if (!health.IsSuccessStatusCode || !checkPrinters) return health.StatusCode;
+        using var printers = await httpClient.GetAsync(PrintersPath, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        return printers.StatusCode;
+    }
+
+    /// <summary>Lists distinct printer identifiers from a response bounded to 1 MiB.</summary>
+    public async Task<IReadOnlyList<string>> ListPrintersAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await httpClient.GetAsync(PrintersPath, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false));
+        if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("printers", out var printers)
+            || printers.ValueKind != JsonValueKind.Array)
+            throw new JsonException("Pressroom returned an invalid printer list.");
+        var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in printers.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } name || !RequestValidator.IsPrinterIdentifier(name))
+                throw new JsonException("Pressroom returned an invalid printer identifier.");
+            names.Add(name);
+        }
+        return names.ToArray();
+    }
+
     public async Task<bool> IsReadyAsync(CancellationToken cancellationToken = default)
     {
-        using var response = await httpClient.GetAsync("v1/health", cancellationToken).ConfigureAwait(false);
+        using var response = await httpClient.GetAsync(HealthPath, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.ServiceUnavailable) return false;
         response.EnsureSuccessStatusCode();
         return true;
