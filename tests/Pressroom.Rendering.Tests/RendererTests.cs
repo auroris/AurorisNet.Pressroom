@@ -166,6 +166,9 @@ public sealed class RendererUnitTests
     [Theory]
     [InlineData("family", "x';}body{")]
     [InlineData("weight", "bold")]
+    // A pattern that ends in $ would accept a final line feed, which would then reach the style sheet.
+    [InlineData("family", "Noto Sans\n")]
+    [InlineData("weight", "400\n")]
     [InlineData("style", "oblique")]
     [InlineData("file", "../NotoSans-Regular.ttf")]
     [InlineData("sha256", "0000000000000000000000000000000000000000000000000000000000000000")]

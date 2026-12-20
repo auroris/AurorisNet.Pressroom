@@ -41,9 +41,10 @@ internal sealed partial class FontCatalog
         Fonts = faces.AsReadOnly();
     }
 
-    [GeneratedRegex("^[A-Za-z0-9 _-]{1,100}$", RegexOptions.CultureInvariant)]
+    // \z, not $: a dollar sign also matches before a final line feed.
+    [GeneratedRegex(@"^[A-Za-z0-9 _-]{1,100}\z", RegexOptions.CultureInvariant)]
     private static partial Regex SafeFamily();
-    [GeneratedRegex("^[1-9]00$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[1-9]00\z", RegexOptions.CultureInvariant)]
     private static partial Regex SafeWeight();
 
     private sealed class Manifest { public FontFace[] Fonts { get; set; } = []; }
