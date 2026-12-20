@@ -82,6 +82,9 @@ public sealed class BrowserRenderer : IHtmlRenderer, IHostedService, IDisposable
         }
     }
 
+    /// <summary>The browser of the current generation, for fault injection by the renderer tests.</summary>
+    internal IBrowser? CurrentBrowser { get { lock (_state) return _generation?.Browser; } }
+
     public RendererSnapshot GetSnapshot()
     {
         lock (_state)
@@ -332,7 +335,7 @@ public sealed class BrowserRenderer : IHtmlRenderer, IHostedService, IDisposable
         return new(pdf, pages, Volatile.Read(ref blocked));
     }
 
-    private static async Task VerifySandboxAsync(IPage page, CancellationToken token)
+    internal static async Task VerifySandboxAsync(IPage page, CancellationToken token)
     {
         // Constructor-only probe: never gather ICE candidates or configure an external
         // server. An ignored/unsupported header must fail startup, including overrides.

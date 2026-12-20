@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -140,16 +139,12 @@ public sealed class BrowserIntegrationTests(BrowserFixture fixture) : IClassFixt
     public async Task SandboxCapabilityCheckRejectsADocumentWithoutEnforcedConnectionPolicy()
     {
         await fixture.ReadyAsync();
-        var generation = typeof(BrowserRenderer).GetField("_generation", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(fixture.Renderer)!;
-        var browser = (IBrowser)generation.GetType().GetProperty("Browser")!.GetValue(generation)!;
+        var browser = fixture.Renderer.CurrentBrowser!;
         await using var context = await browser.NewContextAsync(new() { Offline = true });
         var page = await context.NewPageAsync();
         // Simulate an older/overridden browser ignoring the header. The probe only
         // constructs an RTC object; it never gathers candidates or contacts a server.
-        var verify = typeof(BrowserRenderer).GetMethod("VerifySandboxAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            (Task)verify.Invoke(null, [page, CancellationToken.None])!);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => BrowserRenderer.VerifySandboxAsync(page, CancellationToken.None));
         Assert.Contains("network sandbox", error.Message);
     }
 
@@ -290,9 +285,7 @@ public sealed class BrowserIntegrationTests(BrowserFixture fixture) : IClassFixt
 
         // Fault injection only: obtain this fixture's owned browser and crash it through
         // CDP. No production testing endpoint and no machine-wide process-name kill.
-        var generation = typeof(BrowserRenderer).GetField("_generation", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(fixture.Renderer)!;
-        var browser = (IBrowser)generation.GetType().GetProperty("Browser")!.GetValue(generation)!;
+        var browser = fixture.Renderer.CurrentBrowser!;
         var cdp = await browser.NewBrowserCDPSessionAsync();
         await Assert.ThrowsAnyAsync<PlaywrightException>(() => cdp.SendAsync("Browser.crash"));
         await Assert.ThrowsAsync<RenderUnavailableException>(() => rendering);

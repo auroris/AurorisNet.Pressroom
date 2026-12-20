@@ -418,8 +418,9 @@ public sealed class JobStoreTests : IDisposable
     [Fact]
     public async Task SchedulerRotatesOwnersAndKeepsSyncReservation()
     {
-        using var store = Store();
-        store.Initialize();
+        using var inner = Store();
+        inner.Initialize();
+        var store = new FaultingJobStore(inner);
         _settings.MaxQueueAge = TimeSpan.FromMinutes(10);
         var order = new ConcurrentQueue<string>();
         var renderer = new FakeRenderer { Callback = (request, _) => { order.Enqueue(request.Html); return Task.FromResult(FakeRenderer.Output); } };
@@ -430,10 +431,12 @@ public sealed class JobStoreTests : IDisposable
         store.Submit("b", Request("b1"), null);
         using var scheduler = new JobScheduler(store, coordinator, new FakePrintService(), Options.Create(_settings), NullLogger<JobScheduler>.Instance);
         await scheduler.StartAsync(TestContext.Current.CancellationToken);
-        await Task.Delay(100, TestContext.Current.CancellationToken);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        // With one worker, the scheduler looks at the queue a second time only when nothing is running.
+        // Had it started a job against the reserved slot, that job would be in the order by then.
+        while (store.QueuedCalls < 2) await Task.Delay(10, timeout.Token);
         Assert.Empty(order);
         blocker.Dispose();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (store.Capacity.Queued + store.Capacity.Rendering != 0) await Task.Delay(25, timeout.Token);
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
         Assert.Equal(new[] { "a1", "b1", "a2" }, order);
@@ -570,16 +573,25 @@ public sealed class JobStoreTests : IDisposable
         public void Advance(TimeSpan duration) => _now += duration;
     }
 
-    /// <summary>Delegates to the real store, throwing a storage exception from selected transitions.</summary>
+    /// <summary>
+    /// Delegates to the real store, throwing a storage exception from selected transitions and
+    /// counting how often the scheduler looks at the queue.
+    /// </summary>
     private sealed class FaultingJobStore(LocalJobStore inner) : IJobStore
     {
+        private int _queuedCalls;
         public ConcurrentBag<string> SucceedFailures { get; } = [];
         public ConcurrentBag<string> FailFailures { get; } = [];
+        public int QueuedCalls => Volatile.Read(ref _queuedCalls);
         public void Initialize() => inner.Initialize();
         public RenderJob Submit(string owner, RenderRequest request, string? idempotencyKey) => inner.Submit(owner, request, idempotencyKey);
         public RenderJob? Get(string owner, string id) => inner.Get(owner, id);
         public RenderJobPage List(string owner, JobStatus? status, int limit, string? after) => inner.List(owner, status, limit, after);
-        public IReadOnlyList<StoredJob> Queued() => inner.Queued();
+        public IReadOnlyList<StoredJob> Queued()
+        {
+            Interlocked.Increment(ref _queuedCalls);
+            return inner.Queued();
+        }
         public RenderRequest? ReadRequest(string id) => inner.ReadRequest(id);
         public bool Start(string id) => inner.Start(id);
         public void Succeed(string id, RenderOutput output, long durationMs, PrintJobResult? printJob)
