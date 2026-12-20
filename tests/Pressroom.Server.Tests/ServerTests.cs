@@ -1,11 +1,14 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -125,6 +128,9 @@ public sealed class ServerTests
     [InlineData(AuthMode.ApiKey, "wrong-key-with-enough-length")]
     [InlineData(AuthMode.Anonymous, "")]
     [InlineData(AuthMode.Anonymous, "wrong-key-with-enough-length")]
+    [InlineData(AuthMode.ApiKey, "A-TEST-ONLY-SECRET-WITH-32-CHARACTERS")]
+    [InlineData(AuthMode.ApiKey, "a-test-only-secret-with-32-character")]
+    [InlineData(AuthMode.ApiKey, TestApplication.Secret + "x")]
     public async Task SuppliedInvalidKeyIsRejectedInEitherMode(AuthMode mode, string key)
     {
         using var app = new TestApplication(authMode: mode, javaScriptEnabled: true);
@@ -309,18 +315,34 @@ public sealed class ServerTests
     }
 
     [Theory]
-    [InlineData("{\"html\":\"<p>Hello</p>\",\"unexpected\":true}")]
-    [InlineData("{\"html\":\"<p>Hello</p>\",\"disposition\":\"inline\"}")]
-    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"margins\":{\"top\":\"6in\",\"bottom\":\"6in\"}}}")]
-    [InlineData("{\"html\":\"<base href='https://example.org'><p>Hello</p>\"}")]
-    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"javaScript\":false,\"readiness\":{\"function\":\"true\"}}}")]
-    public async Task InvalidRequestsNeverReachBrowser(string json)
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"unexpected\":true}", "body")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"disposition\":\"inline\"}", "body")]
+    [InlineData("{\"HTML\":\"<p>Hello</p>\"}", "body")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"pageSize\":5}}", "body")]
+    [InlineData("[]", "body")]
+    [InlineData("{", "body")]
+    [InlineData("null", "body")]
+    [InlineData("{\"html\":null}", "html")]
+    [InlineData("{\"html\":\"<base href='https://example.org'><p>Hello</p>\"}", "html")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":null}", "options")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"margins\":null}}", "options.margins")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"margins\":{\"top\":\"6in\",\"bottom\":\"6in\"}}}", "options.margins")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"pageSize\":{\"width\":\"8in\"}}}", "options.pageSize.height")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"timeoutMs\":99}}", "options.timeoutMs")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"timeoutMs\":10001}}", "options.timeoutMs")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"headerTemplate\":\"<base href='https://example.org'>\"}}", "options.headerTemplate")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"footerTemplate\":\"<base href='https://example.org'>\"}}", "options.footerTemplate")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"readiness\":null}}", "options.readiness")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"javaScript\":false,\"readiness\":{\"function\":\"true\"}}}", "options.readiness.function")]
+    public async Task InvalidRequestsNameTheFieldAndNeverReachBrowser(string json, string field)
     {
         using var app = new TestApplication();
         using var client = app.CreateAuthenticatedClient();
         using var response = await client.PostAsync("/v1/render", new StringContent(json, Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal("application/problem+json", response.Content.Headers.ContentType!.MediaType);
+        using var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Contains(field, problem.RootElement.GetProperty("errors").EnumerateObject().Select(error => error.Name));
         Assert.Equal(0, app.Renderer.Calls);
     }
 
@@ -461,6 +483,215 @@ public sealed class ServerTests
         Assert.DoesNotContain("secret caller document text", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
     }
 
+    [Fact]
+    public async Task UnavailableRendererGives503OnHealthAndRenderWithoutReachingTheRenderer()
+    {
+        using var app = new TestApplication();
+        app.Renderer.Ready = false;
+        using var client = app.CreateAuthenticatedClient();
+        using var health = await client.GetAsync("/v1/health", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
+        using var state = JsonDocument.Parse(await health.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("unavailable", state.RootElement.GetProperty("status").GetString());
+        using var response = await client.PostAsync("/v1/render", JsonBody(), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType!.MediaType);
+        Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter!.Delta);
+        Assert.Equal(0, app.Renderer.Calls);
+        app.Renderer.Ready = true;
+        using var ready = JsonDocument.Parse(await client.GetStringAsync("/v1/health", TestContext.Current.CancellationToken));
+        Assert.Equal("ready", ready.RootElement.GetProperty("status").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/v1/render", JsonBody(), TestContext.Current.CancellationToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task RendererLostDuringARenderGives503AndReleasesAdmission()
+    {
+        using var app = new TestApplication();
+        app.Renderer.Callback = (_, _) => throw new RenderUnavailableException("PRIVATE_BROWSER_DETAIL");
+        using var client = app.CreateAuthenticatedClient();
+        using var response = await client.PostAsync("/v1/render", JsonBody(), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter!.Delta);
+        Assert.DoesNotContain("PRIVATE_BROWSER_DETAIL", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        app.Renderer.Callback = null;
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/v1/render", JsonBody(), TestContext.Current.CancellationToken)).StatusCode);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnexpectedFailuresReturnAGeneric500WithoutTheExceptionMessage(bool whilePrinting)
+    {
+        using var app = new TestApplication();
+        if (whilePrinting) app.Printing.Callback = (_, _, _) => throw new InvalidOperationException("SECRET_INTERNAL_DETAIL");
+        else app.Renderer.Callback = (_, _) => throw new InvalidOperationException("SECRET_INTERNAL_DETAIL");
+        using var client = app.CreateAuthenticatedClient();
+        var request = new RenderRequest { Html = "<p>Hello</p>", Printer = whilePrinting ? "office" : null };
+        using var response = await client.PostAsJsonAsync("/v1/render", request, JsonDefaults.Options, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType!.MediaType);
+        var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        Assert.DoesNotContain("SECRET_INTERNAL_DETAIL", body);
+        using var problem = JsonDocument.Parse(body);
+        Assert.False(string.IsNullOrEmpty(problem.RootElement.GetProperty("requestId").GetString()));
+        // The failed request gave its place back.
+        app.Renderer.Callback = null;
+        app.Printing.Callback = null;
+        using var next = await client.PostAsJsonAsync("/v1/render", request, JsonDefaults.Options, TestContext.Current.CancellationToken);
+        Assert.Equal(whilePrinting ? HttpStatusCode.Accepted : HttpStatusCode.OK, next.StatusCode);
+    }
+
+    [Fact]
+    public async Task EveryResponseForbidsCaching()
+    {
+        using var app = new TestApplication();
+        using var anonymous = app.CreateClient();
+        using var client = app.CreateAuthenticatedClient();
+        var responses = new[]
+        {
+            await client.PostAsync("/v1/render", JsonBody(), TestContext.Current.CancellationToken),
+            await client.PostAsync("/v1/render", new StringContent("{", Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken),
+            await anonymous.PostAsync("/v1/render", JsonBody(), TestContext.Current.CancellationToken),
+            await anonymous.GetAsync("/v1/health", TestContext.Current.CancellationToken),
+            await client.GetAsync("/v1/info", TestContext.Current.CancellationToken),
+            await client.GetAsync("/v1/unknown", TestContext.Current.CancellationToken)
+        };
+        Assert.Equal(new[] { HttpStatusCode.OK, HttpStatusCode.BadRequest, HttpStatusCode.Unauthorized, HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.NotFound },
+            responses.Select(response => response.StatusCode));
+        Assert.All(responses, response => Assert.True(response.Headers.CacheControl?.NoStore));
+    }
+
+    [Fact]
+    public async Task OversizedAndUnsupportedBodiesAreRefusedEvenWhileCapacityIsFull()
+    {
+        using var app = new TestApplication(maxBodyBytes: 256);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Renderer.Callback = async (_, token) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return FakeRenderer.Output;
+        };
+        using var client = app.CreateAuthenticatedClient();
+        var first = client.PostAsync("/v1/render", SmallBody(), TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        try
+        {
+            using var excess = await client.PostAsync("/v1/render", SmallBody(), TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.TooManyRequests, excess.StatusCode);
+            // A declared length over the limit and a wrong media type are answered before admission.
+            using var oversized = await client.PostAsync("/v1/render", new StringContent("{\"html\":\"" + new string('x', 400) + "\"}", Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversized.StatusCode);
+            using var unsupported = await client.PostAsync("/v1/render", SmallBody("text/plain"), TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.UnsupportedMediaType, unsupported.StatusCode);
+        }
+        finally { release.TrySetResult(); }
+        Assert.Equal(HttpStatusCode.OK, (await first).StatusCode);
+        Assert.Equal(1, app.Renderer.Calls);
+    }
+
+    [Fact]
+    public async Task OnlyUncompressedUtf8JsonIsAccepted()
+    {
+        using var app = new TestApplication();
+        using var client = app.CreateAuthenticatedClient();
+        var rejected = new Dictionary<string, HttpStatusCode>();
+        foreach (var (contentType, encoding) in new (string?, string?)[] { ("text/plain", null), (null, null), ("application/json; charset=utf-16", null), ("application/json", "br") })
+        {
+            using var response = await client.PostAsync("/v1/render", SmallBody(contentType, encoding), TestContext.Current.CancellationToken);
+            rejected[$"{contentType} {encoding}"] = response.StatusCode;
+        }
+        Assert.All(rejected, pair => Assert.Equal(HttpStatusCode.UnsupportedMediaType, pair.Value));
+        Assert.Equal(0, app.Renderer.Calls);
+        var accepted = new Dictionary<string, HttpStatusCode>();
+        foreach (var (contentType, encoding) in new (string?, string?)[] { ("application/json; charset=UTF-8", null), ("APPLICATION/JSON", null), ("application/json", "identity") })
+        {
+            using var response = await client.PostAsync("/v1/render", SmallBody(contentType, encoding), TestContext.Current.CancellationToken);
+            accepted[$"{contentType} {encoding}"] = response.StatusCode;
+        }
+        Assert.All(accepted, pair => Assert.Equal(HttpStatusCode.OK, pair.Value));
+    }
+
+    [Fact]
+    public async Task OpenApiDocumentListsExactlyTheMappedRoutes()
+    {
+        using var app = new TestApplication(jobsEnabled: true);
+        using var client = app.CreateAuthenticatedClient();
+        using var document = JsonDocument.Parse(await client.GetStringAsync("/openapi/v1.json", TestContext.Current.CancellationToken));
+        var documented = document.RootElement.GetProperty("paths").EnumerateObject()
+            .SelectMany(path => path.Value.EnumerateObject()
+                .Where(operation => operation.Value.ValueKind == JsonValueKind.Object && operation.Value.TryGetProperty("responses", out _))
+                .Select(operation => $"{operation.Name.ToUpperInvariant()} {path.Name}"))
+            .Order(StringComparer.Ordinal).ToArray();
+        // The document does not describe the route that serves it.
+        var mapped = app.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>()
+            .Select(endpoint => (Route: "/" + endpoint.RoutePattern.RawText!.Trim('/'), endpoint.Metadata.GetMetadata<IHttpMethodMetadata>()!.HttpMethods))
+            .Where(endpoint => endpoint.Route != "/openapi/v1.json")
+            .SelectMany(endpoint => endpoint.HttpMethods.Select(method => $"{method} {endpoint.Route}"))
+            .Order(StringComparer.Ordinal).ToArray();
+        Assert.NotEmpty(mapped);
+        Assert.Equal(mapped, documented);
+    }
+
+    [Fact]
+    public async Task InfoListsTheNamedPageSizesThatRequestsAndSettingsAccept()
+    {
+        using var app = new TestApplication();
+        using var client = app.CreateAuthenticatedClient();
+        using var info = JsonDocument.Parse(await client.GetStringAsync("/v1/info", TestContext.Current.CancellationToken));
+        var listed = info.RootElement.GetProperty("pageSizes").EnumerateArray().Select(size => size.GetString()!).ToArray();
+        Assert.Equal(RequestValidator.NamedPageSizes.ToArray(), listed);
+        foreach (var name in listed) new RenderSettings { DefaultPageSize = name }.Validate();
+    }
+
+    [Fact]
+    public async Task ShippedSampleRequestIsAcceptedAndCarriesTheSampleDocument()
+    {
+        var samples = Path.Combine(TestHost.RepositoryRoot(), "samples");
+        var json = await File.ReadAllTextAsync(Path.Combine(samples, "orders-bilingual.request.json"), TestContext.Current.CancellationToken);
+        using var app = new TestApplication(maxBodyBytes: 64 * 1024);
+        using var client = app.CreateAuthenticatedClient();
+        using var response = await client.PostAsync("/v1/render", new StringContent(json, Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        // A checkout may convert the line endings of the HTML file, but not those inside the JSON string.
+        var document = await File.ReadAllTextAsync(Path.Combine(samples, "orders-bilingual.html"), TestContext.Current.CancellationToken);
+        Assert.Equal(document.ReplaceLineEndings("\n"), app.Renderer.LastRequest!.Html.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task RenderLogNamesTheKeyAndNeverTheSecretTheDocumentOrAnExceptionMessage()
+    {
+        var logs = new CapturingLoggerFactory();
+        using var app = new TestApplication(loggerFactory: logs);
+        using var client = app.CreateAuthenticatedClient();
+        var request = new RenderRequest { Html = "<p>DOCUMENT_MARKER</p>", FileName = "FILE_MARKER.pdf" };
+        using var rendered = await client.PostAsJsonAsync("/v1/render", request, JsonDefaults.Options, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, rendered.StatusCode);
+        app.Renderer.Callback = (_, _) => throw new InvalidOperationException("EXCEPTION_MARKER");
+        using var failed = await client.PostAsJsonAsync("/v1/render", request, JsonDefaults.Options, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+
+        // The production log keeps only categories that start with "Pressroom.".
+        var entries = logs.Entries.Where(entry => entry.Category.StartsWith("Pressroom.", StringComparison.Ordinal)).ToArray();
+        var renders = entries.Where(entry => entry.Category == "Pressroom.Server.Render").Select(entry => entry.Message).ToArray();
+        Assert.Equal(2, renders.Length);
+        Assert.Contains("caller integration-test status 200", renders[0]);
+        Assert.Contains("caller integration-test status 500", renders[1]);
+        Assert.Contains(entries, entry => entry.Level == LogLevel.Error && entry.Message.Contains(nameof(InvalidOperationException)));
+        foreach (var hidden in new[] { "DOCUMENT_MARKER", "FILE_MARKER", "EXCEPTION_MARKER", TestApplication.Secret })
+            Assert.DoesNotContain(entries, entry => entry.Message.Contains(hidden));
+    }
+
+    private static HttpContent SmallBody(string? contentType = "application/json", string? contentEncoding = null)
+    {
+        var content = new ByteArrayContent(Encoding.UTF8.GetBytes("{\"html\":\"<p>Hello</p>\"}"));
+        if (contentType is not null) content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+        if (contentEncoding is not null) content.Headers.ContentEncoding.Add(contentEncoding);
+        return content;
+    }
+
     private static StringContent JsonBody(int? timeoutMs = null) => new(JsonSerializer.Serialize(new RenderRequest
     {
         Html = "<!doctype html><html><body><p>Hello</p></body></html>",
@@ -475,7 +706,7 @@ public sealed class ServerTests
 }
 
 internal sealed class TestApplication(bool preauthenticatedPrincipal = false, long maxBodyBytes = 4096, bool blockPdfWrites = false, int bodyReadDelayMs = 0, AuthMode authMode = AuthMode.ApiKey, bool configureKey = true, bool javaScriptEnabled = false,
-    bool jobsEnabled = false, Action<Pressroom.Server.Jobs.JobsSettings>? configureJobs = null, string? pathBase = null, int queueLimit = 0)
+    bool jobsEnabled = false, Action<Pressroom.Server.Jobs.JobsSettings>? configureJobs = null, string? pathBase = null, int queueLimit = 0, ILoggerFactory? loggerFactory = null)
     : WebApplicationFactory<Program>
 {
     public const string Secret = "a-test-only-secret-with-32-characters";
@@ -513,7 +744,7 @@ internal sealed class TestApplication(bool preauthenticatedPrincipal = false, lo
             // These tests exercise HTTP behavior, not log sinks. Avoid opening a process-wide
             // Serilog file sink whose disposal can race the entry point's async shutdown.
             services.RemoveAll<ILoggerFactory>();
-            services.AddSingleton<ILoggerFactory>(NullLoggerFactory.Instance);
+            services.AddSingleton<ILoggerFactory>(loggerFactory ?? NullLoggerFactory.Instance);
             foreach (var descriptor in services.Where(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(BrowserLifecycleService)).ToArray())
                 services.Remove(descriptor);
             services.RemoveAll<IHtmlRenderer>();
@@ -599,6 +830,15 @@ internal static class TestHost
     public static IHostBuilder SelectConfigurationFile(IHostBuilder builder, string path) =>
         builder.ConfigureHostConfiguration(configuration =>
             configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["config"] = path }));
+
+    /// <summary>The checkout that holds the solution, for tests that read shipped files.</summary>
+    public static string RepositoryRoot()
+    {
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "Pressroom.slnx")))
+            root = Path.GetDirectoryName(root.TrimEnd(Path.DirectorySeparatorChar)) ?? throw new InvalidOperationException("Run the tests from a repository checkout.");
+        return root;
+    }
 }
 
 internal sealed class FakeRenderer : IHtmlRenderer
@@ -608,13 +848,33 @@ internal sealed class FakeRenderer : IHtmlRenderer
     public int Calls => Volatile.Read(ref _calls);
     public RenderRequest? LastRequest { get; private set; }
     public Func<RenderRequest, CancellationToken, Task<RenderOutput>>? Callback { get; set; }
+    /// <summary>False stands for a browser that is starting, being replaced or stopped.</summary>
+    public bool Ready { get; set; } = true;
     public Task<RenderOutput> RenderAsync(RenderRequest request, CancellationToken cancellationToken = default)
     {
         Interlocked.Increment(ref _calls);
         LastRequest = request;
         return Callback?.Invoke(request, cancellationToken) ?? Task.FromResult(Output);
     }
-    public RendererSnapshot GetSnapshot() => new() { IsReady = true, BrowserVersion = "test", PlaywrightVersion = "test" };
+    public RendererSnapshot GetSnapshot() => new() { IsReady = Ready, BrowserVersion = "test", PlaywrightVersion = "test" };
+}
+
+/// <summary>Captures every formatted log message with its category, so tests can check what a request logs.</summary>
+internal sealed class CapturingLoggerFactory : ILoggerFactory
+{
+    private readonly ConcurrentQueue<(string Category, LogLevel Level, string Message)> _entries = new();
+    public IReadOnlyList<(string Category, LogLevel Level, string Message)> Entries => _entries.ToArray();
+    public void AddProvider(ILoggerProvider provider) { }
+    public ILogger CreateLogger(string categoryName) => new Logger(categoryName, _entries);
+    public void Dispose() { }
+
+    private sealed class Logger(string category, ConcurrentQueue<(string Category, LogLevel Level, string Message)> entries) : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => entries.Enqueue((category, logLevel, formatter(state, exception) + (exception is null ? "" : " " + exception)));
+    }
 }
 
 internal sealed class StreamingJsonContent : HttpContent

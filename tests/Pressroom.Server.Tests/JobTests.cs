@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
@@ -13,6 +14,7 @@ using Pressroom.Contracts;
 using Pressroom.Rendering;
 using Pressroom.Server.Authentication;
 using Pressroom.Server.Jobs;
+using Pressroom.Server.Printing;
 using Xunit;
 
 namespace Pressroom.Server.Tests;
@@ -116,6 +118,7 @@ public sealed class JobHttpTests
         var pdf = await client.DownloadAsync(job.Id, Token);
         Assert.Equal(FakeRenderer.Output.Pdf, pdf.Bytes);
         Assert.Equal("rapport_été__2026.pdf", pdf.FileName);
+        Assert.Equal(1, pdf.PageCount);
         await client.CancelAsync(job.Id, Token);
         await client.CancelAsync(job.Id, Token);
         Assert.Equal(HttpStatusCode.Gone, (await Assert.ThrowsAsync<PressroomException>(() => client.DownloadAsync(job.Id, Token))).StatusCode);
@@ -196,6 +199,153 @@ public sealed class JobHttpTests
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Empty((await new PressroomClient(http).ListJobsAsync(cancellationToken: Token)).Items);
         Assert.Equal(0, app.Renderer.Calls);
+    }
+
+    [Theory]
+    [InlineData(AuthMode.ApiKey)]
+    [InlineData(AuthMode.Anonymous)]
+    public async Task JobsApplyTheSubmittingKeysJavaScriptPermissionAndServerDefaults(AuthMode mode)
+    {
+        using var app = new TestApplication(authMode: mode, jobsEnabled: true, javaScriptEnabled: true);
+        var rendered = new ConcurrentDictionary<string, RenderRequest>();
+        app.Renderer.Callback = (request, _) =>
+        {
+            rendered[request.Html] = request;
+            return Task.FromResult(FakeRenderer.Output);
+        };
+        using var permitted = app.CreateAuthenticatedClient();
+        using var other = app.CreateClient();
+        other.DefaultRequestHeaders.Add("X-Api-Key", TestApplication.StaticSecret);
+        using var anonymous = app.CreateClient();
+        var callers = new Dictionary<string, HttpClient> { ["permitted"] = permitted, ["other"] = other };
+        if (mode == AuthMode.Anonymous) callers["anonymous"] = anonymous;
+        foreach (var (name, http) in callers)
+        {
+            var job = await new PressroomClient(http).SubmitAsync(Request(name) with { Options = new() { JavaScript = true } }, cancellationToken: Token);
+            Assert.Equal(JobStatus.Succeeded, (await FinishedAsync(http, job.Id)).Status);
+        }
+        // The stored request carries what the submitting caller was allowed, and the server's defaults.
+        var scripted = rendered[Request("permitted").Html].Options!;
+        Assert.True(scripted.JavaScript);
+        Assert.Equal("Letter", scripted.PageSize!.Name);
+        Assert.Equal(5000, scripted.TimeoutMs);
+        foreach (var name in callers.Keys.Where(name => name != "permitted"))
+            Assert.False(rendered[Request(name).Html].Options!.JavaScript);
+    }
+
+    [Theory]
+    [InlineData("render-deadline", "deadline", 504, true)]
+    [InlineData("print-deadline", "deadline", 504, false)]
+    [InlineData("renderer-lost", "renderer_unavailable", 503, true)]
+    [InlineData("printing-unavailable", "printing_unavailable", 503, true)]
+    [InlineData("print-failed", "print_submission", 502, false)]
+    public async Task JobFailuresCarryTheDocumentedCodeAndRetryability(string failure, string code, int status, bool retryable)
+    {
+        using var app = new TestApplication(jobsEnabled: true);
+        switch (failure)
+        {
+            case "render-deadline":
+                app.Renderer.Callback = async (_, token) => { await Task.Delay(Timeout.Infinite, token); return FakeRenderer.Output; };
+                break;
+            case "renderer-lost":
+                app.Renderer.Callback = (_, _) => throw new RenderUnavailableException("PRIVATE_BROWSER_DETAIL");
+                break;
+            case "print-deadline":
+                app.Printing.Callback = async (_, _, token) => { await Task.Delay(Timeout.Infinite, token); throw new InvalidOperationException(); };
+                break;
+            case "printing-unavailable":
+                app.Printing.Callback = (_, _, _) => throw new PrintUnavailableException();
+                break;
+            default:
+                app.Printing.Callback = (_, _, _) => throw new PrintSubmissionException();
+                break;
+        }
+        var printing = failure.StartsWith("print", StringComparison.Ordinal);
+        using var http = app.CreateAuthenticatedClient();
+        var request = Request() with { Printer = printing ? "office" : null, Options = new() { TimeoutMs = 100 } };
+        var submitted = await new PressroomClient(http).SubmitAsync(request, cancellationToken: Token);
+        var job = await FinishedAsync(http, submitted.Id);
+        Assert.Equal(JobStatus.Failed, job.Status);
+        Assert.Equal(code, job.Error!.Code);
+        Assert.Equal(status, job.Error.Status);
+        // Once printing has started, pages may be on paper: the caller must not be told to resubmit.
+        Assert.Equal(retryable, job.Error.Retryable);
+        Assert.DoesNotContain("PRIVATE_BROWSER_DETAIL", JsonSerializer.Serialize(job, JsonDefaults.Options));
+        using var result = await http.GetAsync($"/v1/jobs/{job.Id}/result", Token);
+        Assert.Equal(HttpStatusCode.Conflict, result.StatusCode);
+        Assert.Equal(1, app.Renderer.Calls);
+        Assert.Equal(printing ? 1 : 0, app.Printing.Calls);
+    }
+
+    [Fact]
+    public async Task ListRejectsInvalidFiltersAndCursors()
+    {
+        using var app = new TestApplication(jobsEnabled: true);
+        using var http = app.CreateAuthenticatedClient();
+        var answers = new Dictionary<string, HttpStatusCode>();
+        foreach (var query in new[] { "status=QUEUED", "status=0", "status=done", "status=", "limit=0", "limit=101", "limit=x", "after=../info", "after=" + new string('A', 32) })
+        {
+            using var response = await http.GetAsync("/v1/jobs?" + query, Token);
+            answers[query] = response.StatusCode;
+        }
+        Assert.All(answers, answer => Assert.Equal(HttpStatusCode.BadRequest, answer.Value));
+        using var accepted = await http.GetAsync("/v1/jobs?status=queued&limit=100&after=" + new string('a', 32), Token);
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+    }
+
+    [Fact]
+    public async Task ClientPagesThroughQueuedJobsWithTheServersCursor()
+    {
+        using var app = new TestApplication(jobsEnabled: true);
+        using var http = app.CreateAuthenticatedClient();
+        var client = new PressroomClient(http);
+        using var blocker = app.Services.GetRequiredService<RenderCoordinator>().TryReserveBackground(0);
+        Assert.NotNull(blocker);
+        var submitted = new List<string>();
+        for (var index = 0; index < 3; index++)
+            submitted.Add((await client.SubmitAsync(Request(index.ToString()), cancellationToken: Token)).Id);
+        var listed = new List<string>();
+        string? after = null;
+        do
+        {
+            var page = await client.ListJobsAsync(JobStatus.Queued, 2, after, Token);
+            Assert.InRange(page.Items.Count, 1, 2);
+            listed.AddRange(page.Items.Select(job => job.Id));
+            after = page.NextAfter;
+        } while (after is not null && listed.Count < 10);
+        Assert.Equal(submitted.Order(StringComparer.Ordinal), listed.Order(StringComparer.Ordinal));
+        Assert.Empty((await client.ListJobsAsync(JobStatus.Succeeded, cancellationToken: Token)).Items);
+    }
+
+    [Fact]
+    public async Task JobSubmissionAppliesTheSameBodyRulesBeforeStorage()
+    {
+        using var app = new TestApplication(jobsEnabled: true, maxBodyBytes: 256);
+        using var http = app.CreateAuthenticatedClient();
+        var oversized = "{\"html\":\"" + new string('x', 400) + "\"}";
+        using var declared = await http.PostAsync("/v1/jobs", new StringContent(oversized, Encoding.UTF8, "application/json"), Token);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, declared.StatusCode);
+        using var streamed = await http.PostAsync("/v1/jobs", new StreamingJsonContent(oversized), Token);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, streamed.StatusCode);
+        using var plain = await http.PostAsync("/v1/jobs", new StringContent("{\"html\":\"<p>Hello</p>\"}", Encoding.UTF8, "text/plain"), Token);
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, plain.StatusCode);
+        using var literalNull = await http.PostAsync("/v1/jobs", new StringContent("null", Encoding.UTF8, "application/json"), Token);
+        Assert.Equal(HttpStatusCode.BadRequest, literalNull.StatusCode);
+        Assert.Empty((await new PressroomClient(http).ListJobsAsync(cancellationToken: Token)).Items);
+        Assert.Equal(0, app.Renderer.Calls);
+    }
+
+    /// <summary>Polls the job document without the client's one-second interval.</summary>
+    private static async Task<RenderJob> FinishedAsync(HttpClient http, string id)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            var job = (await http.GetFromJsonAsync<RenderJob>($"/v1/jobs/{id}", JsonDefaults.Options, deadline.Token))!;
+            if (job.IsTerminal) return job;
+            await Task.Delay(10, deadline.Token);
+        }
     }
 
     [Fact]
@@ -563,6 +713,213 @@ public sealed class JobStoreTests : IDisposable
         Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Error && entry.Message.Contains(recorded) && entry.Message.Contains(nameof(IOException)));
         Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Error && entry.Message.Contains(unrecorded) && entry.Message.Contains("could not be recorded"));
         Assert.DoesNotContain(logger.Entries, entry => entry.Message.Contains("simulated storage failure"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StoppingTheSchedulerMarksInFlightWorkInterruptedAndRetryableOnlyBeforePrinting(bool printing)
+    {
+        using var store = Store();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renderer = new FakeRenderer();
+        var printer = new FakePrintService();
+        if (printing)
+            printer.Callback = async (_, _, token) => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, token); throw new InvalidOperationException(); };
+        else
+            renderer.Callback = async (_, token) => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, token); return FakeRenderer.Output; };
+        var coordinator = new RenderCoordinator(renderer, Options.Create(new RenderSettings { Concurrency = 2 }));
+        using var scheduler = new JobScheduler(store, coordinator, printer, Options.Create(_settings), NullLogger<JobScheduler>.Instance);
+        await scheduler.StartAsync(TestContext.Current.CancellationToken);
+        var id = store.Submit("a", Request() with { Printer = printing ? "office" : null }, null).Id;
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        await scheduler.StopAsync(TestContext.Current.CancellationToken);
+        var job = store.Get("a", id)!;
+        Assert.Equal(JobStatus.Failed, job.Status);
+        Assert.Equal("interrupted", job.Error!.Code);
+        Assert.Equal(503, job.Error.Status);
+        Assert.Equal(!printing, job.Error.Retryable);
+    }
+
+    [Fact]
+    public void IdempotencyKeysAreScopedToTheirOwnerAndStoredAsHashes()
+    {
+        const string key = "order-10231-first-attempt";
+        using var store = Store();
+        store.Initialize();
+        var first = store.Submit("key:a", Request(), key).Id;
+        var second = store.Submit("key:b", Request(), key).Id;
+        Assert.NotEqual(first, second);
+        Assert.Equal(first, store.Submit("key:a", Request("changed"), key).Id);
+        Assert.Null(store.Get("key:b", first));
+        Assert.Null(store.Get("key:a", second));
+        foreach (var id in new[] { first, second })
+            Assert.DoesNotContain(key, File.ReadAllText(Path.Combine(_root, "jobs", id, "job.json")));
+    }
+
+    [Fact]
+    public void IdempotentReplayIsNotCountedAgainstTheQueueLimit()
+    {
+        _settings.MaxQueuedPerKey = 1;
+        using var store = Store();
+        store.Initialize();
+        var id = store.Submit("key:a", Request(), "once").Id;
+        Assert.Equal(id, store.Submit("key:a", Request(), "once").Id);
+        Assert.Throws<JobCapacityException>(() => store.Submit("key:a", Request(), "another"));
+        // Another owner has its own share of the queue.
+        Assert.NotEqual(id, store.Submit("key:b", Request(), "once").Id);
+        Assert.Equal(2, store.Capacity.Queued);
+    }
+
+    [Fact]
+    public void CancelledJobsIgnoreLateSuccessAndFailure()
+    {
+        using var store = Store();
+        store.Initialize();
+        var id = store.Submit("owner", Request(), null).Id;
+        Assert.True(store.Start(id));
+        Assert.False(store.Cancel("other", id));
+        Assert.Equal(JobStatus.Rendering, store.Get("owner", id)!.Status);
+        Assert.True(store.Cancel("owner", id));
+        // The render that was running when the job was cancelled still reports its outcome.
+        store.Succeed(id, FakeRenderer.Output, 1, null);
+        store.Fail(id, new(500, "Late failure", Code: "internal", Retryable: false));
+        var job = store.Get("owner", id)!;
+        Assert.Equal(JobStatus.Cancelled, job.Status);
+        Assert.Null(job.Error);
+        Assert.Null(job.PageCount);
+        Assert.False(File.Exists(Path.Combine(_root, "jobs", id, "result.pdf")));
+        Assert.Null(store.OpenResult("owner", id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RestartRefusesSymbolicLinksInJobStorage(bool insideJobFolder)
+    {
+        string id;
+        using (var first = Store())
+        {
+            first.Initialize();
+            id = first.Submit("key:a", Request(), null).Id;
+        }
+        var outside = Path.Combine(_root, "outside");
+        Directory.CreateDirectory(outside);
+        File.WriteAllText(Path.Combine(outside, "result.pdf"), "outside job storage");
+        try
+        {
+            if (insideJobFolder) File.CreateSymbolicLink(Path.Combine(_root, "jobs", id, "result.pdf"), Path.Combine(outside, "result.pdf"));
+            else Directory.CreateSymbolicLink(Path.Combine(_root, "jobs", new string('a', 32)), outside);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Assert.Skip("This account cannot create symbolic links.");
+        }
+        using var restored = Store();
+        Assert.Throws<InvalidOperationException>(() => restored.Initialize());
+        Assert.True(File.Exists(Path.Combine(outside, "result.pdf")));
+    }
+
+    [Theory]
+    [InlineData("schema")]
+    [InlineData("identifier")]
+    [InlineData("request")]
+    public void RestartRejectsMetadataItCannotTrust(string defect)
+    {
+        string id;
+        using (var first = Store())
+        {
+            first.Initialize();
+            id = first.Submit("key:a", Request(), null).Id;
+        }
+        var folder = Path.Combine(_root, "jobs", id);
+        switch (defect)
+        {
+            case "schema":
+                var metadata = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "job.json")))!;
+                Assert.Equal(1, metadata["schemaVersion"]!.GetValue<int>());
+                metadata["schemaVersion"] = 2;
+                File.WriteAllText(Path.Combine(folder, "job.json"), metadata.ToJsonString());
+                break;
+            case "identifier":
+                Directory.Move(folder, Path.Combine(_root, "jobs", new string('b', 32)));
+                break;
+            default:
+                File.Delete(Path.Combine(folder, "request.json"));
+                break;
+        }
+        using var restored = Store();
+        Assert.Throws<InvalidOperationException>(() => restored.Initialize());
+    }
+
+    [Fact]
+    public void RestartRemovesAbandonedPendingFoldersAndTemporaryFilesAndLeavesOtherFoldersAlone()
+    {
+        string id;
+        using (var first = Store())
+        {
+            first.Initialize();
+            id = first.Submit("key:a", Request(), null).Id;
+        }
+        var jobs = Path.Combine(_root, "jobs");
+        var pending = Path.Combine(jobs, ".pending-" + new string('c', 32));
+        Directory.CreateDirectory(pending);
+        File.WriteAllText(Path.Combine(pending, "request.json"), "{}");
+        var temporary = Path.Combine(jobs, id, "job.json.tmp");
+        File.WriteAllText(temporary, "half-written");
+        var unrelated = Path.Combine(jobs, "notes", "readme.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(unrelated)!);
+        File.WriteAllText(unrelated, "kept");
+
+        using var restored = Store();
+        restored.Initialize();
+        Assert.False(Directory.Exists(pending));
+        Assert.False(File.Exists(temporary));
+        Assert.True(File.Exists(unrelated));
+        Assert.Equal(id, Assert.Single(restored.Queued()).Job.Id);
+        Assert.Equal(1, restored.Capacity.Stored);
+    }
+
+    [Fact]
+    public void ListPagesNewestFirstWithoutGapsOrRepeats()
+    {
+        _settings.MaxQueueAge = TimeSpan.FromMinutes(10);
+        using var store = Store();
+        store.Initialize();
+        var ids = new List<string>();
+        for (var index = 0; index < 5; index++)
+        {
+            ids.Add(store.Submit("key:a", Request(), null).Id);
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+        var foreign = store.Submit("key:b", Request(), null).Id;
+        ids.Reverse();
+        Assert.Equal(ids, Walk(store, null));
+        Assert.True(store.Start(ids[2]));
+        Assert.Equal(ids.Where((_, index) => index != 2), Walk(store, JobStatus.Queued));
+        Assert.Equal(new[] { ids[2] }, Walk(store, JobStatus.Rendering));
+        // A cursor the owner cannot see ends the listing; it neither restarts it nor reveals the other job.
+        foreach (var cursor in new[] { new string('f', 32), foreign })
+        {
+            var page = store.List("key:a", null, 2, cursor);
+            Assert.Empty(page.Items);
+            Assert.Null(page.NextAfter);
+        }
+    }
+
+    /// <summary>Follows nextAfter two jobs at a time, as a client lists its jobs.</summary>
+    private static List<string> Walk(LocalJobStore store, JobStatus? status)
+    {
+        var seen = new List<string>();
+        string? after = null;
+        do
+        {
+            var page = store.List("key:a", status, 2, after);
+            Assert.InRange(page.Items.Count, 1, 2);
+            seen.AddRange(page.Items.Select(job => job.Id));
+            after = page.NextAfter;
+        } while (after is not null && seen.Count < 20);
+        return seen;
     }
 
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }

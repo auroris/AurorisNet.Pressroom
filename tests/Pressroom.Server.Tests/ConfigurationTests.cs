@@ -211,12 +211,128 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("deploy/check.settings.json")]
     public void ShippedSettingsFilesUseOnlyKnownKeys(string relativePath)
     {
-        var root = AppContext.BaseDirectory;
-        while (!File.Exists(Path.Combine(root, "Pressroom.slnx")))
-            root = Path.GetDirectoryName(root.TrimEnd(Path.DirectorySeparatorChar)) ?? throw new InvalidOperationException("Run the tests from a repository checkout.");
-        using var services = BindSettings(new ConfigurationBuilder().AddJsonFile(Path.Combine(root, relativePath)).Build());
+        using var services = BindSettings(new ConfigurationBuilder().AddJsonFile(Path.Combine(TestHost.RepositoryRoot(), relativePath)).Build());
         foreach (var section in new[] { "Render", "Paths", "Fonts", "Auth", "Printing", "Jobs" })
             Assert.NotNull(Bind(services, section));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PackagedDefaultsPassStartupValidationAlsoWithJobsEnabled(bool jobsEnabled)
+    {
+        using var services = BindSettings(new ConfigurationBuilder()
+            .AddJsonFile(Path.Combine(TestHost.RepositoryRoot(), "src/Pressroom.Server/appsettings.json"))
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Jobs:Enabled"] = jobsEnabled.ToString() }).Build());
+        var render = (RenderSettings)Bind(services, "Render");
+        ServerConfiguration.ValidateRenderSettings(render);
+        ((PrintingSettings)Bind(services, "Printing")).Validate();
+        var jobs = (JobsSettings)Bind(services, "Jobs");
+        Assert.Equal(jobsEnabled, jobs.Enabled);
+        jobs.Validate(render);
+    }
+
+    [Fact]
+    public void RenderSettingsOutsideTheirLimitsFailValidation()
+    {
+        ServerConfiguration.ValidateRenderSettings(new RenderSettings());
+        ServerConfiguration.ValidateRenderSettings(new RenderSettings
+        {
+            Concurrency = 64, QueueLimit = 1024, MaxBodyBytes = ServerConfiguration.OuterBodyLimit - 1, DefaultTimeoutMs = 100,
+            MaxTimeoutMs = 300_000, ShutdownTimeoutMs = 50_000, CleanupTimeoutMs = 100, RestartAfterRenders = 1
+        });
+        var invalid = new Dictionary<string, Action<RenderSettings>>
+        {
+            ["Concurrency above 64"] = settings => settings.Concurrency = 65,
+            ["QueueLimit below 0"] = settings => settings.QueueLimit = -1,
+            ["QueueLimit above 1024"] = settings => settings.QueueLimit = 1025,
+            ["MaxBodyBytes of 0"] = settings => settings.MaxBodyBytes = 0,
+            ["MaxBodyBytes at the host's limit"] = settings => settings.MaxBodyBytes = ServerConfiguration.OuterBodyLimit,
+            ["DefaultTimeoutMs below 100"] = settings => settings.DefaultTimeoutMs = 99,
+            ["MaxTimeoutMs above five minutes"] = settings => settings.MaxTimeoutMs = 300_001,
+            ["ShutdownTimeoutMs below one second"] = settings => settings.ShutdownTimeoutMs = 999,
+            ["ShutdownTimeoutMs above 50 seconds"] = settings => settings.ShutdownTimeoutMs = 50_001,
+            ["CleanupTimeoutMs below 100"] = settings => settings.CleanupTimeoutMs = 99,
+            ["CleanupTimeoutMs of half the shutdown time"] = settings => settings.CleanupTimeoutMs = settings.ShutdownTimeoutMs / 2,
+            ["RestartAfterRenders of 0"] = settings => settings.RestartAfterRenders = 0,
+            ["DefaultPageSize in another letter case"] = settings => settings.DefaultPageSize = "letter",
+            ["DefaultPageSize that is not offered"] = settings => settings.DefaultPageSize = "B5",
+            ["BrowsersPath that is blank"] = settings => settings.BrowsersPath = " "
+        };
+        Assert.All(invalid, change =>
+        {
+            var settings = new RenderSettings();
+            change.Value(settings);
+            Assert.Throws<InvalidOperationException>(() => ServerConfiguration.ValidateRenderSettings(settings));
+        });
+    }
+
+    [Fact]
+    public void JobSettingsOutsideTheirLimitsFailValidation()
+    {
+        var render = new RenderSettings { Concurrency = 4 };
+        new JobsSettings { Enabled = true }.Validate(render);
+        new JobsSettings { Enabled = true, Workers = 3, MaxQueuedPerKey = 200, MaxStoredBytes = 1024 * 1024 }.Validate(render);
+        var invalid = new Dictionary<string, Action<JobsSettings>>
+        {
+            ["Workers of 0"] = settings => settings.Workers = 0,
+            ["Workers above 64"] = settings => settings.Workers = 65,
+            ["Workers that leave no reserved slot"] = settings => settings.Workers = 4,
+            ["ReservedSyncSlots of 0"] = settings => settings.ReservedSyncSlots = 0,
+            ["ReservedSyncSlots of the whole concurrency"] = settings => settings.ReservedSyncSlots = 4,
+            ["MaxQueued of 0"] = settings => settings.MaxQueued = 0,
+            ["MaxQueued above 100000"] = settings => settings.MaxQueued = 100_001,
+            ["MaxQueuedPerKey of 0"] = settings => settings.MaxQueuedPerKey = 0,
+            ["MaxQueuedPerKey above MaxQueued"] = settings => settings.MaxQueuedPerKey = settings.MaxQueued + 1,
+            ["MaxStoredBytes below 1 MiB"] = settings => settings.MaxStoredBytes = 1024 * 1024 - 1,
+            ["MaxStoredBytes above 1 TiB"] = settings => settings.MaxStoredBytes = 1024L * 1024 * 1024 * 1024 + 1,
+            ["MaxDownloadDuration below one second"] = settings => settings.MaxDownloadDuration = TimeSpan.FromMilliseconds(999),
+            ["MaxDownloadDuration above one day"] = settings => settings.MaxDownloadDuration = TimeSpan.FromDays(1) + TimeSpan.FromSeconds(1),
+            ["MaxQueueAge below one second"] = settings => settings.MaxQueueAge = TimeSpan.FromMilliseconds(999),
+            ["ResultRetention above 30 days"] = settings => settings.ResultRetention = TimeSpan.FromDays(30) + TimeSpan.FromSeconds(1),
+            ["RequestRetention of zero"] = settings => settings.RequestRetention = TimeSpan.Zero
+        };
+        Assert.All(invalid, change =>
+        {
+            var settings = new JobsSettings { Enabled = true };
+            change.Value(settings);
+            Assert.Throws<InvalidOperationException>(() => settings.Validate(render));
+        });
+    }
+
+    [Fact]
+    public void DisabledJobsDoNotConstrainRenderConcurrency()
+    {
+        // The packaged settings keep jobs off, and a server with one render slot must still start.
+        var render = new RenderSettings { Concurrency = 1 };
+        new JobsSettings().Validate(render);
+        Assert.Throws<InvalidOperationException>(() => new JobsSettings { Enabled = true }.Validate(render));
+    }
+
+    [Fact]
+    public void StateRootMustBeAbsoluteAndOutsideTheReleaseFolder()
+    {
+        foreach (var rejected in new[] { "", "state", AppContext.BaseDirectory, Path.Combine(AppContext.BaseDirectory, "state") })
+            Assert.Throws<InvalidOperationException>(() => ServerConfiguration.ResolveStateRoot(new PathsSettings { StateRoot = rejected }));
+        Assert.Equal(Path.GetFullPath(_directory), ServerConfiguration.ResolveStateRoot(new PathsSettings { StateRoot = _directory }));
+        // A folder beside the release folder whose name only starts the same way is not inside it.
+        var sibling = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar) + "-state";
+        Assert.Equal(sibling, ServerConfiguration.ResolveStateRoot(new PathsSettings { StateRoot = sibling }));
+    }
+
+    [Theory]
+    [InlineData("--config")]
+    [InlineData("--config", "--urls")]
+    [InlineData("--config=")]
+    [InlineData("--config", "first.json", "--config=second.json")]
+    public async Task MalformedConfigSelectionStopsStartupWithoutFallingBackToAnotherFile(params string[] args)
+    {
+        var original = Console.Error;
+        using var captured = new StringWriter();
+        Console.SetError(captured);
+        try { Assert.Equal(1, await Program.Main(args)); }
+        finally { Console.SetError(original); }
+        Assert.Contains("--config", captured.ToString());
     }
 
     private static ServiceProvider BindSettings(IConfiguration configuration)
