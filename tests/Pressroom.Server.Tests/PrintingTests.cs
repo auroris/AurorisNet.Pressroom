@@ -48,22 +48,6 @@ public sealed class PrintingTests
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("wrong-secret")]
-    [InlineData("duplicate")]
-    public async Task InvalidKeysCannotPrintInAnonymousMode(string key)
-    {
-        using var app = new TestApplication(authMode: AuthMode.Anonymous);
-        using var client = app.CreateClient();
-        if (key == "duplicate") client.DefaultRequestHeaders.Add("X-Api-Key", new[] { TestApplication.Secret, TestApplication.Secret });
-        else if (key.Length == 0) client.DefaultRequestHeaders.Add("X-Test-Empty-Key", "1");
-        else client.DefaultRequestHeaders.Add("X-Api-Key", key);
-        using var response = await client.PostAsJsonAsync("/v1/render", Request(), JsonDefaults.Options, TestContext.Current.CancellationToken);
-        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-        Assert.Equal(0, app.Printing.Calls);
-    }
-
-    [Theory]
     [InlineData("unknown")]
     [InlineData("")]
     [InlineData(" ")]

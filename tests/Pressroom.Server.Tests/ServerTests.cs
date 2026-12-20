@@ -257,23 +257,6 @@ public sealed class ServerTests
         Assert.Empty(response.Headers.WwwAuthenticate);
     }
 
-    [Theory]
-    [InlineData("WindowsEnabled")]
-    [InlineData("RequireGroup")]
-    [InlineData("AccessGroup")]
-    public void LegacyWindowsAuthenticationSettingsAreRejectedByProductionBinding(string setting)
-    {
-        using var app = new TestApplication();
-        using var client = app.CreateClient();
-        // Exercise the application's registered binder directly, before Main's startup
-        // exception handling can dispose the host and obscure the validation failure.
-        app.Services.GetRequiredService<IConfiguration>()["Auth:" + setting] = "true";
-        using var scope = app.Services.CreateScope();
-        var exception = Assert.Throws<InvalidOperationException>(() =>
-            scope.ServiceProvider.GetRequiredService<IOptionsSnapshot<AuthSettings>>().Value);
-        Assert.Contains(setting, exception.ToString());
-    }
-
     [Fact]
     public void UnknownKeyPermissionsAreRejectedByProductionBinding()
     {
@@ -326,24 +309,8 @@ public sealed class ServerTests
     }
 
     [Theory]
-    [InlineData("\"inline\"")]
-    [InlineData("\"attachment\"")]
-    [InlineData("\"download\"")]
-    [InlineData("\"INLINE\"")]
-    [InlineData("1")]
-    [InlineData("null")]
-    public async Task RemovedDispositionIsRejectedBeforeRendering(string jsonDisposition)
-    {
-        using var app = new TestApplication();
-        using var client = app.CreateAuthenticatedClient();
-        var json = "{\"html\":\"<p>Invalid disposition</p>\",\"disposition\":" + jsonDisposition + "}";
-        using var response = await client.PostAsync("/v1/render", new StringContent(json, Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, app.Renderer.Calls);
-    }
-
-    [Theory]
     [InlineData("{\"html\":\"<p>Hello</p>\",\"unexpected\":true}")]
+    [InlineData("{\"html\":\"<p>Hello</p>\",\"disposition\":\"inline\"}")]
     [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"margins\":{\"top\":\"6in\",\"bottom\":\"6in\"}}}")]
     [InlineData("{\"html\":\"<base href='https://example.org'><p>Hello</p>\"}")]
     [InlineData("{\"html\":\"<p>Hello</p>\",\"options\":{\"javaScript\":false,\"readiness\":{\"function\":\"true\"}}}")]

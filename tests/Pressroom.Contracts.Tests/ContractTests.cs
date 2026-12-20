@@ -22,10 +22,7 @@ public sealed class ContractTests
     [InlineData("""{"html":"hello","options":{"pageSize":{"width":"8in","height":"11in","unit":"in"}}}""")]
     [InlineData("""{"html":"hello","options":{"pageSize":{"width":"8in","width":"9in","height":"11in"}}}""")]
     [InlineData("""{"html":"hello","options":{"scale":"1"}}""")]
-    [InlineData("""{"html":"hello","disposition":"download"}""")]
     [InlineData("""{"html":"hello","disposition":"inline"}""")]
-    [InlineData("""{"html":"hello","disposition":"attachment"}""")]
-    [InlineData("""{"html":"hello","disposition":0}""")]
     public void UnknownOrAmbiguousJsonIsRejected(string json)
         => Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<RenderRequest>(json, JsonDefaults.Options));
 

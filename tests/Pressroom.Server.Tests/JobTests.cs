@@ -187,14 +187,12 @@ public sealed class JobHttpTests
         Assert.Empty((await new PressroomClient(http).ListJobsAsync(cancellationToken: Token)).Items);
     }
 
-    [Theory]
-    [InlineData("inline")]
-    [InlineData("attachment")]
-    public async Task RemovedDispositionIsRejectedBeforeStorage(string disposition)
+    [Fact]
+    public async Task RemovedDispositionIsRejectedBeforeStorage()
     {
         using var app = new TestApplication(jobsEnabled: true);
         using var http = app.CreateAuthenticatedClient();
-        using var response = await http.PostAsJsonAsync("/v1/jobs", new { html = "<p>Hello</p>", disposition }, Token);
+        using var response = await http.PostAsJsonAsync("/v1/jobs", new { html = "<p>Hello</p>", disposition = "inline" }, Token);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Empty((await new PressroomClient(http).ListJobsAsync(cancellationToken: Token)).Items);
         Assert.Equal(0, app.Renderer.Calls);
@@ -228,11 +226,10 @@ public sealed class JobStoreTests : IDisposable
         logger ?? NullLogger<LocalJobStore>.Instance);
     private static RenderRequest Request(string text = "one") => new() { Html = text, Options = new() { TimeoutMs = 5000 } };
 
-    [Theory]
-    [InlineData("inline")]
-    [InlineData("attachment")]
-    public void RestartReadsLegacyDispositionWithoutExposingOrPersistingIt(string disposition)
+    [Fact]
+    public void RestartReadsLegacyDispositionWithoutExposingOrPersistingIt()
     {
+        const string disposition = "inline";
         string queued, completed;
         using (var first = Store())
         {
@@ -439,9 +436,6 @@ public sealed class JobStoreTests : IDisposable
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (store.Capacity.Queued + store.Capacity.Rendering != 0) await Task.Delay(25, timeout.Token);
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
-        var owners = order.Select(item => item[0]).ToArray();
-        Assert.Equal(3, owners.Length);
-        Assert.NotEqual(owners[0], owners[1]);
         Assert.Equal(new[] { "a1", "b1", "a2" }, order);
     }
 

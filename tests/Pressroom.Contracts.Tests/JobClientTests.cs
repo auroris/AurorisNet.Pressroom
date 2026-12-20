@@ -21,9 +21,15 @@ public sealed class JobClientTests
     {
         Assert.Equal($"\"{text}\"", JsonSerializer.Serialize(status, JsonDefaults.Options));
         Assert.Equal(status, JsonSerializer.Deserialize<JobStatus>($"\"{text}\"", JsonDefaults.Options));
-        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<JobStatus>("0", JsonDefaults.Options));
-        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<JobStatus>("\"unknown\"", JsonDefaults.Options));
     }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("\"unknown\"")]
+    [InlineData("\"Queued\"")]
+    [InlineData("null")]
+    public void StatusRejectsNumbersAndNamesItDoesNotKnow(string json)
+        => Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<JobStatus>(json, JsonDefaults.Options));
 
     [Fact]
     public async Task SubmitCarriesIdempotencyAndWaitPollsUntilTerminal()
