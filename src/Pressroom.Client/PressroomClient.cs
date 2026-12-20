@@ -91,7 +91,8 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
         return result;
     }
 
-    private static async Task<PressroomException> ReadFailureAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private static async Task<PressroomException> ReadFailureAsync(HttpResponseMessage response, CancellationToken cancellationToken,
+        string fallbackTitle = "Pressroom rejected the render request.")
     {
         string? title = null, detail = null, code = null;
         bool? retryable = null;
@@ -119,7 +120,7 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
         var retryAfter = response.Headers.RetryAfter?.Delta;
         if (retryAfter is null && response.Headers.RetryAfter?.Date is { } date)
             retryAfter = TimeSpan.FromTicks(Math.Max(0, (date - DateTimeOffset.UtcNow).Ticks));
-        return new PressroomException(response.StatusCode, title ?? "Pressroom rejected the render request.", detail, validationErrors, retryAfter) { Code = code, Retryable = retryable };
+        return new PressroomException(response.StatusCode, title ?? fallbackTitle, detail, validationErrors, retryAfter) { Code = code, Retryable = retryable };
     }
 
     private const string HealthPath = "v1/health";
@@ -138,7 +139,8 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
     public async Task<IReadOnlyList<string>> ListPrintersAsync(CancellationToken cancellationToken = default)
     {
         using var response = await httpClient.GetAsync(PrintersPath, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+            throw await ReadFailureAsync(response, cancellationToken, "Pressroom rejected the printer list request.").ConfigureAwait(false);
         var content = await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false);
         try
         {
@@ -158,11 +160,16 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
         catch (JsonException exception) { throw new HttpRequestException("Pressroom returned an invalid printer list.", exception); }
     }
 
+    /// <summary>
+    /// True for a ready service and false for 503. Any other error status is not an answer about readiness
+    /// (the health route needs no key, so a 401 or 404 comes from something else) and throws PressroomException.
+    /// </summary>
     public async Task<bool> IsReadyAsync(CancellationToken cancellationToken = default)
     {
         using var response = await httpClient.GetAsync(HealthPath, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.ServiceUnavailable) return false;
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+            throw await ReadFailureAsync(response, cancellationToken, "Pressroom did not answer the readiness check.").ConfigureAwait(false);
         return true;
     }
 

@@ -207,8 +207,8 @@ policy to start from:
 
 Many applications keep an **HTML fallback**: when no Pressroom URL is configured, or a render
 fails, they send the same HTML to the browser and let the user print it. `IsReadyAsync` reads
-`/v1/health` and returns `false` while the service is unavailable, for dashboards and startup
-checks.
+`/v1/health` and returns `false` while the service is unavailable (503), for dashboards and
+startup checks. Any other error status throws `PressroomException`.
 
 ## Local development
 

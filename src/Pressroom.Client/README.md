@@ -26,6 +26,6 @@ var pdf = await pressroom.RenderAsync(new RenderRequest
 await File.WriteAllBytesAsync(pdf.FileName, pdf.Bytes);
 ```
 
-Methods: `RenderAsync`, `RenderStreamAsync`, `PrintAsync`, `SubmitAsync`, `GetJobAsync`, `WaitAsync`, `DownloadAsync`, `DownloadStreamAsync`, `CancelAsync`, `RenderManyAsync`, and `IsReadyAsync`. Invalid requests throw `ArgumentException`; HTTP errors throw `PressroomException` (no automatic retries).
+Methods: `RenderAsync`, `RenderStreamAsync`, `PrintAsync`, `SubmitAsync`, `GetJobAsync`, `WaitAsync`, `DownloadAsync`, `DownloadStreamAsync`, `CancelAsync`, `RenderManyAsync`, and `IsReadyAsync`. Invalid requests throw `ArgumentException`; HTTP errors throw `PressroomException` (no automatic retries), except that `IsReadyAsync` returns `false` for a 503.
 
 See the [client guide](https://github.com/auroris/AurorisNet.Pressroom/blob/main/docs/development/client.md), [API reference](https://github.com/auroris/AurorisNet.Pressroom/blob/main/docs/development/api.md), and [MIT License](https://github.com/auroris/AurorisNet.Pressroom/blob/main/LICENSE).

@@ -405,8 +405,36 @@ public sealed class ClientTests
         using var http = CreateClient((_, _) => Task.FromResult(new HttpResponseMessage(status)));
         var client = new PressroomClient(http);
         Assert.True(await client.IsReadyAsync(TestContext.Current.CancellationToken));
-        status = HttpStatusCode.InternalServerError;
-        await Assert.ThrowsAnyAsync<Exception>(() => client.IsReadyAsync(TestContext.Current.CancellationToken));
+        // The health route needs no key and answers 200 or 503, so any other status comes from something else.
+        foreach (var unexpected in new[] { HttpStatusCode.InternalServerError, HttpStatusCode.Unauthorized, HttpStatusCode.NotFound })
+        {
+            status = unexpected;
+            var failure = await Assert.ThrowsAsync<PressroomException>(() => client.IsReadyAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(unexpected, failure.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task PrinterDiscoveryFailureCarriesTheStatusAndProblemDetails()
+    {
+        var problem = true;
+        using var http = CreateClient((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            if (problem)
+                response.Content = new StringContent("""{"title":"Authentication required","detail":"Send a valid X-Api-Key."}""", Encoding.UTF8, "application/problem+json");
+            return Task.FromResult(response);
+        });
+        var client = new PressroomClient(http);
+        var failure = await Assert.ThrowsAsync<PressroomException>(() => client.ListPrintersAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(HttpStatusCode.Unauthorized, failure.StatusCode);
+        Assert.Equal("Send a valid X-Api-Key.", failure.Detail);
+        Assert.StartsWith("Authentication required", failure.Message);
+        // Without a problem body the status still arrives, and the message names the call.
+        problem = false;
+        failure = await Assert.ThrowsAsync<PressroomException>(() => client.ListPrintersAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(HttpStatusCode.Unauthorized, failure.StatusCode);
+        Assert.Contains("printer list", failure.Message);
     }
 
     private static HttpResponseMessage Pdf(Action<HttpResponseMessage>? configure = null)
