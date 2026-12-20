@@ -160,7 +160,8 @@ public static partial class RequestValidator
         return true;
     }
 
-    [GeneratedRegex(@"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|mm|cm|in)$", RegexOptions.CultureInvariant)]
+    // \z, not $: a dollar sign also matches before a final line feed.
+    [GeneratedRegex(@"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|mm|cm|in)\z", RegexOptions.CultureInvariant)]
     private static partial Regex CssLength();
 
     [GeneratedRegex(@"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
