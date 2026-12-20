@@ -2,7 +2,10 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Playwright;
@@ -48,6 +51,29 @@ public sealed class RendererUnitTests
     }
 
     [Fact]
+    public void PrintTemplatesArePrefixedWithTheResourcePolicyAndOtherOptionsAreCarriedOver()
+    {
+        var mapped = BrowserRenderer.MapPdfOptions(new RenderOptions
+        {
+            HeaderTemplate = "<span class=\"title\"></span>", FooterTemplate = null,
+            Landscape = true, Scale = 0.5, PrintBackground = false, DisplayHeaderFooter = false, Tagged = false, Outline = false
+        }, "A4");
+        // Chromium prints the templates as documents of their own, so each must carry the policy first.
+        Assert.StartsWith("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src data:;", mapped.HeaderTemplate);
+        Assert.Contains("script-src 'none'", mapped.HeaderTemplate);
+        Assert.EndsWith("\"><span class=\"title\"></span>", mapped.HeaderTemplate);
+        Assert.Null(mapped.FooterTemplate);
+        Assert.StartsWith("<meta http-equiv=\"Content-Security-Policy\"", BrowserRenderer.MapPdfOptions(new RenderOptions()).FooterTemplate);
+        Assert.Equal("A4", mapped.Format);
+        Assert.True(mapped.Landscape);
+        Assert.Equal(0.5f, mapped.Scale);
+        Assert.False(mapped.PrintBackground);
+        Assert.False(mapped.DisplayHeaderFooter);
+        Assert.False(mapped.Tagged);
+        Assert.False(mapped.Outline);
+    }
+
+    [Fact]
     public void InvalidSettingsFailBeforeBrowserStartup()
     {
         Assert.Throws<InvalidOperationException>(() => new RenderSettings { Concurrency = 0 }.Validate());
@@ -69,6 +95,134 @@ public sealed class RendererUnitTests
         Assert.Equal(0, renderer.GetSnapshot().Active);
         Assert.Equal(0, renderer.GetSnapshot().Queued);
     }
+
+    [Fact]
+    public async Task RequestsOutsideTheRendererContractAreRejected()
+    {
+        using var renderer = Renderer();
+        foreach (var options in new[] { null, new RenderOptions { TimeoutMs = 0 }, new RenderOptions { TimeoutMs = 60_001 } })
+            await Assert.ThrowsAsync<ArgumentException>(() => renderer.RenderAsync(new() { Html = "<p>Static document</p>", Options = options }, TestContext.Current.CancellationToken));
+        Assert.Equal(0, renderer.GetSnapshot().Queued);
+    }
+
+    [Fact]
+    public async Task RenderBeforeStartIsUnavailableAndLeavesNoQueuedWork()
+    {
+        using var renderer = Renderer(new RenderSettings { Concurrency = 1 });
+        // The second call needs the one slot back; the short budget bounds the wait if it was not returned.
+        for (var attempt = 0; attempt < 2; attempt++)
+            await Assert.ThrowsAsync<RenderUnavailableException>(() => renderer.RenderAsync(new()
+            {
+                Html = "<p>Too early</p>", Options = new() { TimeoutMs = 2000 }
+            }, TestContext.Current.CancellationToken));
+        var snapshot = renderer.GetSnapshot();
+        Assert.False(snapshot.IsReady);
+        Assert.Equal(0, snapshot.Active);
+        Assert.Equal(0, snapshot.Queued);
+    }
+
+    [Fact]
+    public async Task FailedStartRemovesItsInstanceFolderAndCannotBeRepeated()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64) Assert.Skip("The browser package supports x64 processes only.");
+        var stateRoot = Path.Combine(Path.GetTempPath(), "pressroom-renderer-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var renderer = Renderer(new RenderSettings { BrowsersPath = "no-browsers-" + Guid.NewGuid().ToString("N") }, stateRoot);
+            var missing = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.StartAsync(TestContext.Current.CancellationToken));
+            Assert.Contains("browsers directory", missing.Message);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(stateRoot, "temp")));
+            Assert.False(renderer.GetSnapshot().IsReady);
+            var repeated = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.StartAsync(TestContext.Current.CancellationToken));
+            Assert.Contains("only once", repeated.Message);
+            await Assert.ThrowsAsync<RenderUnavailableException>(() => renderer.RenderAsync(new() { Html = "<p>Static document</p>" }, TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            if (Directory.Exists(stateRoot)) Directory.Delete(stateRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task StateRootInsideTheReleaseFolderIsRefusedBeforeAnythingIsWritten()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64) Assert.Skip("The browser package supports x64 processes only.");
+        var stateRoot = Path.Combine(AppContext.BaseDirectory, "state-" + Guid.NewGuid().ToString("N"));
+        using var renderer = Renderer(stateRoot: stateRoot);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.StartAsync(TestContext.Current.CancellationToken));
+        Assert.Contains("StateRoot", error.Message);
+        Assert.False(Directory.Exists(stateRoot));
+    }
+
+    [Fact]
+    public void PackagedFontManifestMatchesItsFiles()
+    {
+        // The catalog checks every file against its checksum; a font updated without its hash fails here.
+        var catalog = new FontCatalog(RuntimePaths.ResolveApplicationPath(new FontsSettings().Manifest));
+        Assert.Contains(new PackagedFont("Noto Sans", "400", "normal"), catalog.Fonts);
+        Assert.Equal(catalog.Fonts.Count, catalog.Css.Split("@font-face{").Length - 1);
+    }
+
+    [Theory]
+    [InlineData("family", "x';}body{")]
+    [InlineData("weight", "bold")]
+    [InlineData("style", "oblique")]
+    [InlineData("file", "../NotoSans-Regular.ttf")]
+    [InlineData("sha256", "0000000000000000000000000000000000000000000000000000000000000000")]
+    public void FontManifestRejectsUnsafeOrMismatchedEntries(string property, string value)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "pressroom-font-tests", Guid.NewGuid().ToString("N"));
+        var fonts = Path.Combine(directory, "fonts");
+        Directory.CreateDirectory(fonts);
+        try
+        {
+            var packaged = RuntimePaths.ResolveApplicationPath("fonts/NotoSans-Regular.ttf");
+            File.Copy(packaged, Path.Combine(fonts, "NotoSans-Regular.ttf"));
+            // The file outside the manifest folder exists, so only the path check can refuse it.
+            File.Copy(packaged, Path.Combine(directory, "NotoSans-Regular.ttf"));
+            var face = new Dictionary<string, string>
+            {
+                ["family"] = "Noto Sans", ["weight"] = "400", ["style"] = "normal", ["file"] = "NotoSans-Regular.ttf",
+                ["sha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(packaged)))
+            };
+            var manifest = Path.Combine(fonts, "manifest.json");
+            File.WriteAllText(manifest, JsonSerializer.Serialize(new { fonts = new[] { face } }));
+            Assert.Single(new FontCatalog(manifest).Fonts);
+            face[property] = value;
+            File.WriteAllText(manifest, JsonSerializer.Serialize(new { fonts = new[] { face } }));
+            Assert.Throws<InvalidOperationException>(() => new FontCatalog(manifest));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MissingOrEmptyFontManifestStopsStartup()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "pressroom-font-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var manifest = Path.Combine(directory, "manifest.json");
+            Assert.Throws<InvalidOperationException>(() => new FontCatalog(manifest));
+            foreach (var content in new[] { "null", "{}", "{\"fonts\":[]}" })
+            {
+                File.WriteAllText(manifest, content);
+                Assert.Throws<InvalidOperationException>(() => new FontCatalog(manifest));
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static BrowserRenderer Renderer(RenderSettings? settings = null, string? stateRoot = null) => new(
+        Options.Create(settings ?? new RenderSettings()),
+        Options.Create(stateRoot is null ? new PathsSettings() : new PathsSettings { StateRoot = stateRoot }),
+        Options.Create(new FontsSettings()), NullLogger<BrowserRenderer>.Instance);
 }
 
 public sealed class BrowserFactAttribute : FactAttribute
@@ -206,6 +360,53 @@ public sealed class BrowserIntegrationTests(BrowserFixture fixture) : IClassFixt
         Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(10));
         Assert.Equal(0, fixture.Renderer.GetSnapshot().Active);
         Assert.Equal(1, (await fixture.RenderAsync("<p>Recovered</p>")).PageCount);
+    }
+
+    [BrowserFact]
+    public async Task MissingReadinessSelectorFailsWithinItsBudgetAndNextRenderSucceeds()
+    {
+        var error = await Assert.ThrowsAsync<RenderDocumentException>(() => fixture.RenderAsync("<p>No such element</p>", new()
+        {
+            Readiness = new() { Selector = "#never", TimeoutMs = 150 }
+        }));
+        Assert.Contains("readiness", error.Message);
+        Assert.Equal(0, fixture.Renderer.GetSnapshot().Active);
+        Assert.Equal(1, (await fixture.RenderAsync("<p id=\"ready\">Present</p>", new() { Readiness = new() { Selector = "#ready" } })).PageCount);
+    }
+
+    [BrowserFact]
+    public async Task OwnProcessingBudgetEndsARenderWithoutACallerToken()
+    {
+        await fixture.ReadyAsync();
+        var elapsed = Stopwatch.StartNew();
+        // No caller token and a readiness budget far beyond the processing budget: only the
+        // renderer's own bound can end this render.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Renderer.RenderAsync(new()
+        {
+            Html = "<p>Never ready</p>",
+            Options = new() { JavaScript = true, TimeoutMs = 300, Readiness = new() { Function = "false", TimeoutMs = 30_000 } }
+        }, CancellationToken.None));
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(15));
+        Assert.Equal(0, fixture.Renderer.GetSnapshot().Active);
+        Assert.Equal(1, (await fixture.RenderAsync("<p>Recovered</p>")).PageCount);
+    }
+
+    [BrowserFact]
+    public async Task LocaleAndTimeZoneReachTheDocument()
+    {
+        var result = await fixture.RenderAsync("""
+            <!doctype html><html><body><p id="out"></p><script>
+            document.getElementById('out').textContent = 'LOCALE=' + navigator.language
+                + ' ZONE=' + Intl.DateTimeFormat().resolvedOptions().timeZone
+                + ' NOON=' + new Date(Date.UTC(2026, 0, 15, 12)).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+            </script></body></html>
+            """, new() { JavaScript = true, DisplayHeaderFooter = false, Locale = "fr-CA", TimeZone = "America/St_Johns" });
+        using var pdf = PdfDocument.Open(result.Pdf);
+        var text = pdf.GetPage(1).Text;
+        Assert.Contains("LOCALE=fr-CA", text);
+        Assert.Contains("ZONE=America/St_Johns", text);
+        // Noon UTC in January is 08:30 in Newfoundland.
+        Assert.Contains("NOON=08:30", text);
     }
 
     [BrowserFact]
