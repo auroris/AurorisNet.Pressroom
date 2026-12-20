@@ -28,7 +28,7 @@ code works.
 | `samples/` | The bilingual sample document, its request, and an example settings file |
 | `docs/` | The administrator guides, which ship in every release |
 | `docs/development/` | This guide, the API reference, the authoring and client guides, and the design page |
-| `.github/workflows/` | `ci.yml`, `release.yml` and `containers.yml` |
+| `.github/workflows/` | `ci.yml`, `weekly-release.yml`, `release.yml` and `containers.yml` |
 
 ## Rules for changes
 
