@@ -98,12 +98,16 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
             try
             {
                 using var problem = JsonDocument.Parse(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false));
-                if (problem.RootElement.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String) title = t.GetString();
-                if (problem.RootElement.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String) detail = d.GetString();
-                if (problem.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String) code = c.GetString();
-                if (problem.RootElement.TryGetProperty("retryable", out var r) && r.ValueKind is JsonValueKind.True or JsonValueKind.False) retryable = r.GetBoolean();
-                if (problem.RootElement.TryGetProperty("errors", out var e) && e.ValueKind == JsonValueKind.Object)
-                    validationErrors = e.Deserialize<Dictionary<string, string[]>>();
+                // Reading a member of anything but an object throws, which would also hide the status.
+                if (problem.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (problem.RootElement.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String) title = t.GetString();
+                    if (problem.RootElement.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String) detail = d.GetString();
+                    if (problem.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String) code = c.GetString();
+                    if (problem.RootElement.TryGetProperty("retryable", out var r) && r.ValueKind is JsonValueKind.True or JsonValueKind.False) retryable = r.GetBoolean();
+                    if (problem.RootElement.TryGetProperty("errors", out var e) && e.ValueKind == JsonValueKind.Object)
+                        validationErrors = e.Deserialize<Dictionary<string, string[]>>();
+                }
             }
             catch (JsonException) { }
             catch (HttpRequestException) { }
