@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Pressroom.Client;
 
@@ -117,6 +118,154 @@ public sealed class JobClientTests
         Assert.Equal(3, submits);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => moving);
+    }
+
+    [Fact]
+    public async Task ListValidatesItsArgumentsAndSendsThemAsTheDocumentedQuery()
+    {
+        string? sent = null;
+        using var http = Http((message, _) =>
+        {
+            sent = message.RequestUri!.PathAndQuery;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"items":[],"nextAfter":null}""", Encoding.UTF8, "application/json")
+            });
+        });
+        var client = new PressroomClient(http);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ListJobsAsync(limit: 0, cancellationToken: Token));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ListJobsAsync(limit: 101, cancellationToken: Token));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ListJobsAsync((JobStatus)99, cancellationToken: Token));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ListJobsAsync(after: "../info", cancellationToken: Token));
+        Assert.Null(sent);
+        var page = await client.ListJobsAsync(JobStatus.Rendering, 100, Id, Token);
+        Assert.Empty(page.Items);
+        Assert.Null(page.NextAfter);
+        Assert.Equal($"/nested/v1/jobs?limit=100&status=rendering&after={Id}", sent);
+        await client.ListJobsAsync(cancellationToken: Token);
+        Assert.Equal("/nested/v1/jobs?limit=50", sent);
+    }
+
+    [Theory]
+    [InlineData("ok-status")]
+    [InlineData("not-json")]
+    [InlineData("invalid-id")]
+    public async Task SubmissionAcceptsOnlyA202JobDocument(string defect)
+    {
+        using var http = Http((_, _) => Task.FromResult(Defective(defect, defect == "ok-status" ? HttpStatusCode.OK : HttpStatusCode.Accepted)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => new PressroomClient(http).SubmitAsync(new() { Html = "hello" }, cancellationToken: Token));
+    }
+
+    [Theory]
+    [InlineData("not-json")]
+    [InlineData("invalid-id")]
+    [InlineData("other-job")]
+    public async Task PollAcceptsOnlyTheRequestedJobsDocument(string defect)
+    {
+        using var http = Http((_, _) => Task.FromResult(Defective(defect, HttpStatusCode.OK)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => new PressroomClient(http).GetJobAsync(Id, Token));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task WaitRejectsANonPositiveMaximumBeforePolling(int milliseconds)
+    {
+        using var http = Http((_, _) => throw new InvalidOperationException("No request should be sent."));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => new PressroomClient(http).WaitAsync(Id, Token, TimeSpan.FromMilliseconds(milliseconds)));
+    }
+
+    [Fact]
+    public async Task BatchReportsPrinterRequestsAndTransportFailuresAsItems()
+    {
+        var calls = 0;
+        using var http = Http((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromException<HttpResponseMessage>(new HttpRequestException("Connection refused."));
+        });
+        var requests = new[] { new RenderRequest { Html = "print", Printer = "office" }, new RenderRequest { Html = "pdf" } };
+        var results = await CollectAsync(new PressroomClient(http).RenderManyAsync(requests, 2, Token));
+        var print = Assert.Single(results, item => item.Request.Printer is not null);
+        Assert.Null(print.Pdf);
+        Assert.Equal(HttpStatusCode.BadRequest, print.Error!.StatusCode);
+        Assert.Equal("invalid_request", print.Error.Code);
+        Assert.False(print.Error.Retryable);
+        // The server may have accepted the job, so a lost connection says nothing about retrying.
+        var lost = Assert.Single(results, item => item.Request.Printer is null);
+        Assert.Null(lost.Pdf);
+        Assert.Equal("transport", lost.Error!.Code);
+        Assert.Null(lost.Error.Retryable);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData(JobStatus.Failed, true, HttpStatusCode.UnprocessableEntity, "document")]
+    [InlineData(JobStatus.Expired, false, HttpStatusCode.Gone, "expired")]
+    [InlineData(JobStatus.Cancelled, false, HttpStatusCode.Conflict, "cancelled")]
+    public async Task BatchMapsUnsuccessfulJobsToAnErrorItemWithoutDownloading(JobStatus status, bool withError, HttpStatusCode expected, string code)
+    {
+        var sent = new List<string>();
+        using var http = Http((message, _) =>
+        {
+            sent.Add($"{message.Method} {message.RequestUri!.AbsolutePath}");
+            if (message.Method == HttpMethod.Post) return Task.FromResult(Response(JobStatus.Queued, HttpStatusCode.Accepted));
+            var job = new RenderJob { Id = Id, Status = status, Error = withError ? new JobError(422, "Document could not be rendered", Code: "document", Retryable: false) : null };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(job, options: JsonDefaults.Options) });
+        });
+        var item = Assert.Single(await CollectAsync(new PressroomClient(http).RenderManyAsync(new[] { new RenderRequest { Html = "hello" } }, 1, Token)));
+        Assert.Null(item.Pdf);
+        Assert.Equal(expected, item.Error!.StatusCode);
+        Assert.Equal(code, item.Error.Code);
+        Assert.False(item.Error.Retryable);
+        Assert.Equal(new[] { "POST /nested/v1/jobs", $"GET /nested/v1/jobs/{Id}" }, sent);
+    }
+
+    [Fact]
+    public async Task BatchDownloadsThenDeletesEachSucceededJob()
+    {
+        var sent = new List<string>();
+        using var http = Http((message, _) =>
+        {
+            var path = message.RequestUri!.AbsolutePath;
+            sent.Add($"{message.Method} {path}");
+            if (message.Method == HttpMethod.Post) return Task.FromResult(Response(JobStatus.Queued, HttpStatusCode.Accepted));
+            if (message.Method == HttpMethod.Delete) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            if (!path.EndsWith("/result", StringComparison.Ordinal)) return Task.FromResult(Response(JobStatus.Succeeded));
+            var pdf = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("%PDF-batch"u8.ToArray()) };
+            pdf.Content.Headers.ContentType = new("application/pdf");
+            return Task.FromResult(pdf);
+        });
+        var item = Assert.Single(await CollectAsync(new PressroomClient(http).RenderManyAsync(new[] { new RenderRequest { Html = "hello" } }, 1, Token)));
+        Assert.Null(item.Error);
+        Assert.Equal("%PDF-batch"u8.ToArray(), item.Pdf!.Bytes);
+        Assert.Equal(new[] { "POST /nested/v1/jobs", $"GET /nested/v1/jobs/{Id}", $"GET /nested/v1/jobs/{Id}/result", $"DELETE /nested/v1/jobs/{Id}" }, sent);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1025)]
+    public async Task BatchRejectsAnInFlightBoundOutsideOneTo1024(int maxInFlight)
+    {
+        using var http = Http((_, _) => throw new InvalidOperationException("No request should be sent."));
+        await using var iterator = new PressroomClient(http).RenderManyAsync(new[] { new RenderRequest { Html = "hello" } }, maxInFlight, Token).GetAsyncEnumerator(Token);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => iterator.MoveNextAsync().AsTask());
+    }
+
+    private static async Task<List<RenderManyResult>> CollectAsync(IAsyncEnumerable<RenderManyResult> items)
+    {
+        var results = new List<RenderManyResult>();
+        await foreach (var item in items) results.Add(item);
+        return results;
+    }
+
+    /// <summary>A job response with one thing wrong: a media type that is not JSON, a malformed id, or another job's id.</summary>
+    private static HttpResponseMessage Defective(string defect, HttpStatusCode code)
+    {
+        var id = defect switch { "invalid-id" => "not-a-job-id", "other-job" => new string('f', 32), _ => Id };
+        var response = new HttpResponseMessage(code) { Content = JsonContent.Create(new RenderJob { Id = id }, options: JsonDefaults.Options) };
+        if (defect == "not-json") response.Content.Headers.ContentType = new("text/html");
+        return response;
     }
 
     private static HttpResponseMessage Response(JobStatus status, HttpStatusCode code = HttpStatusCode.OK)
