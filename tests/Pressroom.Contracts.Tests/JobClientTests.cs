@@ -146,6 +146,39 @@ public sealed class JobClientTests
         Assert.Equal("/nested/v1/jobs?limit=50", sent);
     }
 
+    [Fact]
+    public async Task JobDocumentsAndPagesWithMembersTheClientDoesNotKnowAreStillRead()
+    {
+        // A newer server may add members, also inside the error and the links. Only requests are strict.
+        var job = """
+            {"id":"ID","status":"failed","createdUtc":"2026-11-02T03:10:00Z","expiresUtc":"2026-11-02T03:20:00Z","fileName":"statement.pdf",
+             "priority":"low","attempts":[1,2],
+             "error":{"type":"about:blank","title":"Document could not be rendered","status":422,"code":"document","retryable":false,"hint":"Check the selector."},
+             "links":{"self":"/v1/jobs/ID","result":"/v1/jobs/ID/result","events":"/v1/jobs/ID/events"}}
+            """.Replace("ID", Id);
+        using var http = Http((message, _) =>
+        {
+            var body = message.Method == HttpMethod.Get && message.RequestUri!.Query.Length != 0
+                ? "{\"items\":[" + job + "],\"nextAfter\":null,\"total\":1}" : job;
+            return Task.FromResult(new HttpResponseMessage(message.Method == HttpMethod.Post ? HttpStatusCode.Accepted : HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
+        });
+        var client = new PressroomClient(http);
+        var submitted = await client.SubmitAsync(new() { Html = "hello" }, cancellationToken: Token);
+        var polled = await client.GetJobAsync(Id, Token);
+        var listed = Assert.Single((await client.ListJobsAsync(cancellationToken: Token)).Items);
+        foreach (var read in new[] { submitted, polled, listed })
+        {
+            Assert.Equal(Id, read.Id);
+            Assert.Equal(JobStatus.Failed, read.Status);
+            Assert.Equal("statement.pdf", read.FileName);
+            Assert.Equal("document", read.Error!.Code);
+            Assert.Equal($"/v1/jobs/{Id}/result", read.Links!.Result);
+        }
+    }
+
     [Theory]
     [InlineData("ok-status")]
     [InlineData("not-json")]

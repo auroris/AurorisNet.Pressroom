@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Pressroom.Contracts;
 
 namespace Pressroom.Client;
@@ -9,6 +10,9 @@ namespace Pressroom.Client;
 /// <summary>Uses a caller-owned HttpClient, whose BaseAddress ends with a slash.</summary>
 public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRenderer
 {
+    // A newer server may add members to a response. Requests, and the server, stay strict.
+    private static readonly JsonSerializerOptions ResponseOptions = new(JsonDefaults.Options) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip };
+
     public async Task<RenderedPdf> RenderAsync(RenderRequest request, CancellationToken cancellationToken = default)
     {
         await using var result = await RenderStreamAsync(request, cancellationToken).ConfigureAwait(false);
@@ -80,7 +84,7 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
             throw await ReadFailureAsync(response, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Accepted || response.Content.Headers.ContentType?.MediaType != "application/json")
             throw new HttpRequestException("Pressroom returned an unexpected print response.");
-        var result = JsonSerializer.Deserialize<PrintJobResult>(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false), JsonDefaults.Options);
+        var result = JsonSerializer.Deserialize<PrintJobResult>(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false), ResponseOptions);
         if (result is null || string.IsNullOrWhiteSpace(result.JobId) || result.Status != "submitted"
             || !string.Equals(result.Printer, request.Printer, StringComparison.OrdinalIgnoreCase) || result.PageCount < 1)
             throw new HttpRequestException("Pressroom returned an invalid print receipt.");

@@ -192,6 +192,8 @@ catch (PressroomException ex) when (ex.StatusCode == HttpStatusCode.Unprocessabl
 ```
 
 A response that is neither an error nor the expected PDF or JSON throws `HttpRequestException`.
+The client ignores members of a JSON response that it does not know, so a newer server can add
+them.
 
 Retries belong to the calling application, within a total deadline that suits the document. A
 policy to start from:

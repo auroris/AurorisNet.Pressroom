@@ -181,6 +181,18 @@ public sealed class ClientTests
         Assert.Equal("OFFICE", result.Printer);
     }
 
+    [Fact]
+    public async Task PrintReadsAReceiptWithAMemberTheClientDoesNotKnow()
+    {
+        // A newer server may add members. Only requests are strict.
+        using var http = CreateClient((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Accepted)
+        {
+            Content = new StringContent("""{"jobId":"job-1","printer":"office","status":"submitted","pageCount":2,"tray":"upper"}""", Encoding.UTF8, "application/json")
+        }));
+        var result = await new PressroomClient(http).PrintAsync(new() { Html = "<p>Print</p>", Printer = "office" }, TestContext.Current.CancellationToken);
+        Assert.Equal(new PrintJobResult("job-1", "office", "submitted", 2), result);
+    }
+
     [Theory]
     [InlineData("""{"jobId":"","printer":"office","status":"submitted","pageCount":2}""")]
     [InlineData("""{"jobId":"job-1","printer":"office","status":"queued","pageCount":2}""")]
