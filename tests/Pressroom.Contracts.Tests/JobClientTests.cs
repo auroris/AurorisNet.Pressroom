@@ -200,6 +200,48 @@ public sealed class JobClientTests
     }
 
     [Theory]
+    [InlineData("{\"id\":")]
+    [InlineData("<html>Sign in</html>")]
+    [InlineData("[]")]
+    [InlineData("{\"id\":\"" + Id + "\",\"status\":\"paused\",\"jobId\":5,\"items\":{}}")]
+    public async Task MalformedSuccessfulJsonIsAnHttpRequestExceptionThatCarriesTheJsonException(string body)
+    {
+        using var http = Http((message, _) => Task.FromResult(new HttpResponseMessage(message.Method == HttpMethod.Post ? HttpStatusCode.Accepted : HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        }));
+        var client = new PressroomClient(http);
+        var calls = new Func<Task>[]
+        {
+            () => client.SubmitAsync(new() { Html = "hello" }, cancellationToken: Token),
+            () => client.GetJobAsync(Id, Token),
+            () => client.ListJobsAsync(cancellationToken: Token),
+            () => client.PrintAsync(new() { Html = "hello", Printer = "office" }, Token)
+        };
+        foreach (var call in calls)
+        {
+            // The client guide promises this type, so that callers need not know which JSON library the client uses.
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(call);
+            Assert.IsAssignableFrom<JsonException>(failure.InnerException);
+        }
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"items":null}""")]
+    [InlineData("""{"items":[null]}""")]
+    [InlineData("""{"items":[{"id":"not-a-job-id"}]}""")]
+    public async Task ListAcceptsOnlyAPageOfJobDocuments(string body)
+    {
+        using var http = Http((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        }));
+        await Assert.ThrowsAsync<HttpRequestException>(() => new PressroomClient(http).ListJobsAsync(cancellationToken: Token));
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(-1)]
     public async Task WaitRejectsANonPositiveMaximumBeforePolling(int milliseconds)

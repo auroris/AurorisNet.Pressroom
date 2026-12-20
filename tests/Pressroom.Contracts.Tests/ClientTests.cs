@@ -346,15 +346,17 @@ public sealed class ClientTests
     [InlineData("""{"printers":"office"}""")]
     [InlineData("""{"printers":["two words"]}""")]
     [InlineData("""{"printers":[5]}""")]
+    [InlineData("""{"printers":["office"]""")]
+    [InlineData("<html>Sign in</html>")]
     public async Task PrinterDiscoveryRejectsMalformedLists(string body)
     {
         using var http = CreateClient((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         }));
-        // Which of the two exception types a malformed success body raises is not settled here.
-        var failure = await Assert.ThrowsAnyAsync<Exception>(() => new PressroomClient(http).ListPrintersAsync(TestContext.Current.CancellationToken));
-        Assert.True(failure is JsonException or HttpRequestException, failure.ToString());
+        // The client guide promises HttpRequestException for a successful response that is not the expected JSON.
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => new PressroomClient(http).ListPrintersAsync(TestContext.Current.CancellationToken));
+        Assert.IsAssignableFrom<JsonException>(failure.InnerException);
     }
 
     [Fact]

@@ -34,8 +34,9 @@ public sealed partial class PressroomClient
             + (after is null ? "" : "&after=" + after);
         using var response = await httpClient.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw await ReadFailureAsync(response, cancellationToken).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<RenderJobPage>(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false), ResponseOptions)
-            ?? throw new HttpRequestException("Missing job list.");
+        var page = await ReadJsonAsync<RenderJobPage>(response.Content, cancellationToken).ConfigureAwait(false);
+        if (page?.Items is null || page.Items.Any(job => job is null || !JobValidation.IsId(job.Id))) throw new HttpRequestException("Invalid job list.");
+        return page;
     }
 
     public async Task<RenderJob> WaitAsync(string id, CancellationToken cancellationToken = default, TimeSpan? maxWait = null)
@@ -162,7 +163,7 @@ public sealed partial class PressroomClient
     private static async Task<RenderJob> ReadJobAsync(HttpResponseMessage response, CancellationToken token)
     {
         if (response.Content.Headers.ContentType?.MediaType != "application/json") throw new HttpRequestException("The job response is not JSON.");
-        var job = JsonSerializer.Deserialize<RenderJob>(await ReadBoundedContentAsync(response.Content, token).ConfigureAwait(false), ResponseOptions);
+        var job = await ReadJsonAsync<RenderJob>(response.Content, token).ConfigureAwait(false);
         if (job is null || !JobValidation.IsId(job.Id)) throw new HttpRequestException("Invalid job document.");
         return job;
     }

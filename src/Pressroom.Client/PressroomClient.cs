@@ -84,7 +84,7 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
             throw await ReadFailureAsync(response, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Accepted || response.Content.Headers.ContentType?.MediaType != "application/json")
             throw new HttpRequestException("Pressroom returned an unexpected print response.");
-        var result = JsonSerializer.Deserialize<PrintJobResult>(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false), ResponseOptions);
+        var result = await ReadJsonAsync<PrintJobResult>(response.Content, cancellationToken).ConfigureAwait(false);
         if (result is null || string.IsNullOrWhiteSpace(result.JobId) || result.Status != "submitted"
             || !string.Equals(result.Printer, request.Printer, StringComparison.OrdinalIgnoreCase) || result.PageCount < 1)
             throw new HttpRequestException("Pressroom returned an invalid print receipt.");
@@ -139,18 +139,23 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
     {
         using var response = await httpClient.GetAsync(PrintersPath, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        using var json = JsonDocument.Parse(await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false));
-        if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("printers", out var printers)
-            || printers.ValueKind != JsonValueKind.Array)
-            throw new JsonException("Pressroom returned an invalid printer list.");
-        var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in printers.EnumerateArray())
+        var content = await ReadBoundedContentAsync(response.Content, cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } name || !RequestValidator.IsPrinterIdentifier(name))
-                throw new JsonException("Pressroom returned an invalid printer identifier.");
-            names.Add(name);
+            using var json = JsonDocument.Parse(content);
+            if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("printers", out var printers)
+                || printers.ValueKind != JsonValueKind.Array)
+                throw new JsonException("The response is not an object with a printers array.");
+            var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in printers.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } name || !RequestValidator.IsPrinterIdentifier(name))
+                    throw new JsonException("The response holds an invalid printer identifier.");
+                names.Add(name);
+            }
+            return names.ToArray();
         }
-        return names.ToArray();
+        catch (JsonException exception) { throw new HttpRequestException("Pressroom returned an invalid printer list.", exception); }
     }
 
     public async Task<bool> IsReadyAsync(CancellationToken cancellationToken = default)
@@ -159,6 +164,14 @@ public sealed partial class PressroomClient(HttpClient httpClient) : IPdfRendere
         if (response.StatusCode == HttpStatusCode.ServiceUnavailable) return false;
         response.EnsureSuccessStatusCode();
         return true;
+    }
+
+    /// <summary>Reads a successful JSON response. A body that is not the expected JSON is a failed response, not a parsing error.</summary>
+    private static async Task<T?> ReadJsonAsync<T>(HttpContent content, CancellationToken cancellationToken)
+    {
+        var bytes = await ReadBoundedContentAsync(content, cancellationToken).ConfigureAwait(false);
+        try { return JsonSerializer.Deserialize<T>(bytes, ResponseOptions); }
+        catch (JsonException exception) { throw new HttpRequestException("Pressroom returned a response that is not the expected JSON.", exception); }
     }
 
     private static async Task<byte[]> ReadBoundedContentAsync(HttpContent content, CancellationToken cancellationToken)
