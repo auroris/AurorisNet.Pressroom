@@ -163,6 +163,8 @@ await foreach (RenderManyResult item in pressroom.RenderManyAsync(requests, 8, c
 - Results arrive as jobs complete, and each carries its request. Exactly one of `Pdf` and `Error`
   is set.
 - The client never repeats a submission or a render that failed.
+- When the delete after a download fails, the item still carries the PDF. The server keeps the
+  result until it expires.
 - A failure of the HTTP connection, a timeout of your `HttpClient` and a response the client
   cannot read each give an error with the code `transport` and no `Retryable` value, because the
   server may have accepted the job. List your jobs before you submit again.

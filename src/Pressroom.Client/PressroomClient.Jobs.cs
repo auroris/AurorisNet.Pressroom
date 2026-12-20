@@ -140,7 +140,10 @@ public sealed partial class PressroomClient
                 return new(request, null, new((HttpStatusCode)error.Status, error.Title, error.Detail, error.Errors, null) { Code = error.Code, Retryable = error.Retryable });
             }
             var pdf = await DownloadAsync(job.Id, token).ConfigureAwait(false);
-            await CancelAsync(job.Id, token).ConfigureAwait(false);
+            // The PDF is in hand. A delete that fails leaves the result on the server until it expires there.
+            try { await CancelAsync(job.Id, token).ConfigureAwait(false); }
+            catch (Exception exception) when (exception is PressroomException or HttpRequestException
+                || exception is OperationCanceledException && !token.IsCancellationRequested) { }
             return new(request, pdf, null);
         }
         catch (PressroomException exception) { return new(request, null, exception); }

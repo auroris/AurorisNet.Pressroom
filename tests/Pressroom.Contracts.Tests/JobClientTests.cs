@@ -360,6 +360,37 @@ public sealed class JobClientTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BatchKeepsTheDownloadedPdfWhenTheDeleteAfterItFails(bool connectionLost)
+    {
+        var deletes = 0;
+        using var http = Http((message, _) =>
+        {
+            var path = message.RequestUri!.AbsolutePath;
+            if (message.Method == HttpMethod.Post) return Task.FromResult(Response(JobStatus.Queued, HttpStatusCode.Accepted));
+            if (message.Method == HttpMethod.Delete)
+            {
+                deletes++;
+                if (connectionLost) return Task.FromException<HttpResponseMessage>(new HttpRequestException("Connection reset."));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("""{"title":"Service stopping"}""", Encoding.UTF8, "application/problem+json")
+                });
+            }
+            if (!path.EndsWith("/result", StringComparison.Ordinal)) return Task.FromResult(Response(JobStatus.Succeeded));
+            var pdf = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("%PDF-batch"u8.ToArray()) };
+            pdf.Content.Headers.ContentType = new("application/pdf");
+            return Task.FromResult(pdf);
+        });
+        var item = Assert.Single(await CollectAsync(new PressroomClient(http).RenderManyAsync(new[] { new RenderRequest { Html = "hello" } }, 1, Token)));
+        // The delete only frees server storage early. Its failure must not cost the caller a finished PDF.
+        Assert.Null(item.Error);
+        Assert.Equal("%PDF-batch"u8.ToArray(), item.Pdf!.Bytes);
+        Assert.Equal(1, deletes);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1025)]
     public async Task BatchRejectsAnInFlightBoundOutsideOneTo1024(int maxInFlight)
