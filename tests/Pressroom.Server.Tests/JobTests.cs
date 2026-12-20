@@ -480,12 +480,18 @@ public sealed class JobStoreTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_root, "jobs", done, "request.json")));
         _clock.Advance(TimeSpan.FromSeconds(4));
         store.Sweep();
-        Assert.Equal(JobStatus.Expired, store.Get("key:a", queued)!.Status);
+        var neverStarted = store.Get("key:a", queued)!;
+        Assert.Equal(JobStatus.Expired, neverStarted.Status);
+        Assert.Equal("queue_expired", neverStarted.Error!.Code);
+        Assert.False(neverStarted.Error.Retryable);
         Assert.False(File.Exists(Path.Combine(_root, "jobs", failed, "request.json")));
         _clock.Advance(TimeSpan.FromSeconds(2));
         store.Sweep();
         Assert.False(File.Exists(Path.Combine(_root, "jobs", done, "result.pdf")));
-        Assert.Equal(JobStatus.Expired, store.Get("key:a", done)!.Status);
+        var retained = store.Get("key:a", done)!;
+        Assert.Equal(JobStatus.Expired, retained.Status);
+        Assert.Equal("expired", retained.Error!.Code);
+        Assert.False(retained.Error.Retryable);
         _clock.Advance(TimeSpan.FromSeconds(6));
         store.Sweep();
         Assert.Equal(0, store.Capacity.Stored);
@@ -547,6 +553,7 @@ public sealed class JobStoreTests : IDisposable
         store.Start(id);
         store.Succeed(id, new(new byte[800_000], 1, 0), 1, null);
         Assert.Equal("storage_full", store.Get("key:a", id)!.Error!.Code);
+        Assert.True(store.Get("key:a", id)!.Error!.Retryable);
         Assert.True(store.Capacity.StoredBytes <= _settings.MaxStoredBytes);
         Assert.False(File.Exists(Path.Combine(_root, "jobs", id, "result.pdf")));
         if (!OperatingSystem.IsWindows())
@@ -739,6 +746,48 @@ public sealed class JobStoreTests : IDisposable
         Assert.Equal("interrupted", job.Error!.Code);
         Assert.Equal(503, job.Error.Status);
         Assert.Equal(!printing, job.Error.Retryable);
+    }
+
+    [Fact]
+    public void RestartMarksAnInFlightPrintJobInterruptedAndNotRetryable()
+    {
+        string id;
+        using (var first = Store())
+        {
+            first.Initialize();
+            id = first.Submit("key:a", Request() with { Printer = "office" }, null).Id;
+            Assert.True(first.Start(id));
+        }
+        using var restored = Store();
+        restored.Initialize();
+        // The service died after the job started, so the pages may already be in the print queue.
+        var job = restored.Get("key:a", id)!;
+        Assert.Equal(JobStatus.Failed, job.Status);
+        Assert.Equal("interrupted", job.Error!.Code);
+        Assert.False(job.Error.Retryable);
+        Assert.Empty(restored.Queued());
+    }
+
+    [Fact]
+    public void CompletedDownloadExpiresTheResultOnlyWhenResultsAreDeletedOnDownload()
+    {
+        using var store = Store();
+        store.Initialize();
+        var id = store.Submit("owner", Request(), null).Id;
+        store.Start(id);
+        store.Succeed(id, FakeRenderer.Output, 1, null);
+        store.OpenResult("owner", id)!.Dispose();
+        store.CompleteDownload(id);
+        Assert.Equal(JobStatus.Succeeded, store.Get("owner", id)!.Status);
+        _settings.DeleteResultOnDownload = true;
+        store.OpenResult("owner", id)!.Dispose();
+        store.CompleteDownload(id);
+        var downloaded = store.Get("owner", id)!;
+        Assert.Equal(JobStatus.Expired, downloaded.Status);
+        Assert.Equal("downloaded", downloaded.Error!.Code);
+        Assert.False(downloaded.Error.Retryable);
+        Assert.False(File.Exists(Path.Combine(_root, "jobs", id, "result.pdf")));
+        Assert.Null(store.OpenResult("owner", id));
     }
 
     [Fact]
