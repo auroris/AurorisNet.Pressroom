@@ -398,6 +398,26 @@
                 "description": "Polling delay in seconds."
               }
             }
+          },
+          "503": {
+            "description": "Service stopping. The job was not accepted.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The request body did not arrive within the maximum processing timeout. The job was not accepted.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       },

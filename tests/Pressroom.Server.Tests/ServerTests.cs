@@ -636,6 +636,18 @@ public sealed class ServerTests
     }
 
     [Fact]
+    public async Task OpenApiDocumentListsEveryStatusThatJobSubmissionAnswers()
+    {
+        using var app = new TestApplication(jobsEnabled: true);
+        using var client = app.CreateAuthenticatedClient();
+        using var document = JsonDocument.Parse(await client.GetStringAsync("/openapi/v1.json", TestContext.Current.CancellationToken));
+        var documented = document.RootElement.GetProperty("paths").GetProperty("/v1/jobs").GetProperty("post").GetProperty("responses")
+            .EnumerateObject().Select(response => response.Name).ToArray();
+        // The document is written by hand. 503 and 504 are the stop and the body deadline of JobEndpoints.SubmitAsync.
+        Assert.Equal(new[] { "202", "400", "401", "404", "413", "415", "429", "503", "504" }, documented);
+    }
+
+    [Fact]
     public async Task InfoListsTheNamedPageSizesThatRequestsAndSettingsAccept()
     {
         using var app = new TestApplication();
