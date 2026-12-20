@@ -147,8 +147,14 @@ public sealed class LocalJobStore(IOptions<JobsSettings> configured, IOptions<Pa
 
     public RenderRequest? ReadRequest(string id)
     {
-        lock (_sync) return _jobs.TryGetValue(id, out var job) && job.Job.Status == JobStatus.Queued
-            ? JsonSerializer.Deserialize<RenderRequest>(File.ReadAllBytes(FilePath(id, "request.json")), StorageReadOptions) : null;
+        lock (_sync)
+        {
+            if (!_jobs.TryGetValue(id, out var job) || job.Job.Status != JobStatus.Queued) return null;
+            // Null tells the scheduler that the job is no longer queued. A stored request that holds the
+            // JSON literal null is damaged like any other unreadable one, and must not look the same.
+            return JsonSerializer.Deserialize<RenderRequest>(File.ReadAllBytes(FilePath(id, "request.json")), StorageReadOptions)
+                ?? throw new InvalidDataException("The stored job request is empty.");
+        }
     }
 
     private static JsonSerializerOptions CreateStorageReadOptions()

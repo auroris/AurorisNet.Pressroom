@@ -723,6 +723,48 @@ public sealed class JobStoreTests : IDisposable
     }
 
     [Theory]
+    [InlineData("null")]
+    [InlineData("{\"html\":")]
+    public async Task DamagedStoredRequestFailsItsJobAsInternalAndTheSchedulerMovesOn(string content)
+    {
+        _settings.MaxQueueAge = TimeSpan.FromMinutes(10);
+        string damaged, healthy;
+        using (var first = Store())
+        {
+            first.Initialize();
+            damaged = first.Submit("a", Request("damaged"), null).Id;
+            healthy = first.Submit("a", Request("healthy"), null).Id;
+        }
+        // Valid JSON that holds no request, or a file cut short, while the service was stopped.
+        File.WriteAllText(Path.Combine(_root, "jobs", damaged, "request.json"), content);
+        using var store = Store();
+        var logger = new ListLogger<JobScheduler>();
+        var renderer = new FakeRenderer();
+        var coordinator = new RenderCoordinator(renderer, Options.Create(new RenderSettings { Concurrency = 2 }));
+        using var scheduler = new JobScheduler(store, coordinator, new FakePrintService(), Options.Create(_settings), logger);
+        await scheduler.StartAsync(TestContext.Current.CancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            // The damaged job is first in the queue. A scheduler that keeps retrying it never starts the next one.
+            while (store.Get("a", healthy)!.Status != JobStatus.Succeeded) await Task.Delay(25, timeout.Token);
+        }
+        finally
+        {
+            await scheduler.StopAsync(CancellationToken.None);
+        }
+        var failed = store.Get("a", damaged)!;
+        Assert.Equal(JobStatus.Failed, failed.Status);
+        Assert.Equal("internal", failed.Error!.Code);
+        Assert.Equal(500, failed.Error.Status);
+        Assert.False(failed.Error.Retryable);
+        Assert.Equal(1, renderer.Calls);
+        Assert.Empty(store.Queued());
+        Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Error && entry.Message.Contains("Job scheduling failed"));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task StoppingTheSchedulerMarksInFlightWorkInterruptedAndRetryableOnlyBeforePrinting(bool printing)
