@@ -274,6 +274,48 @@ public sealed class JobClientTests
         Assert.Equal(1, calls);
     }
 
+    [Fact]
+    public async Task BatchReportsAnUnreadableResponseATimeoutAndABrokenBodyAsItemsAndFinishesTheRest()
+    {
+        const string broken = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        using var http = Http(async (message, token) =>
+        {
+            var path = message.RequestUri!.AbsolutePath;
+            if (message.Method == HttpMethod.Post)
+            {
+                using var sent = JsonDocument.Parse(await message.Content!.ReadAsStringAsync(token));
+                var html = sent.RootElement.GetProperty("html").GetString();
+                // Only HttpClient.Timeout ends this request: the batch's own token is never cancelled.
+                if (html == "slow") await Task.Delay(Timeout.Infinite, token);
+                return html == "unreadable"
+                    ? new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StringContent("{\"id\":", Encoding.UTF8, "application/json") }
+                    : Job(html == "broken" ? broken : Id, JobStatus.Queued, HttpStatusCode.Accepted);
+            }
+            if (message.Method == HttpMethod.Delete) return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (!path.EndsWith("/result", StringComparison.Ordinal)) return Job(path.Split('/')[^1], JobStatus.Succeeded, HttpStatusCode.OK);
+            var pdf = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = path.Contains(broken, StringComparison.Ordinal) ? new StreamContent(new BrokenStream()) : new ByteArrayContent("%PDF-batch"u8.ToArray())
+            };
+            pdf.Content.Headers.ContentType = new("application/pdf");
+            return pdf;
+        });
+        http.Timeout = TimeSpan.FromMilliseconds(250);
+        var requests = new[] { "unreadable", "slow", "broken", "good" }.Select(html => new RenderRequest { Html = html });
+        var results = (await CollectAsync(new PressroomClient(http).RenderManyAsync(requests, 4, Token))).ToDictionary(item => item.Request.Html);
+        Assert.Equal(4, results.Count);
+        foreach (var name in new[] { "unreadable", "slow", "broken" })
+        {
+            Assert.Null(results[name].Pdf);
+            Assert.Equal(HttpStatusCode.BadGateway, results[name].Error!.StatusCode);
+            Assert.Equal("transport", results[name].Error!.Code);
+            // The server may hold a job for any of them, so none says whether to submit again.
+            Assert.Null(results[name].Error!.Retryable);
+        }
+        Assert.Null(results["good"].Error);
+        Assert.Equal("%PDF-batch"u8.ToArray(), results["good"].Pdf!.Bytes);
+    }
+
     [Theory]
     [InlineData(JobStatus.Failed, true, HttpStatusCode.UnprocessableEntity, "document")]
     [InlineData(JobStatus.Expired, false, HttpStatusCode.Gone, "expired")]
@@ -341,6 +383,22 @@ public sealed class JobClientTests
         var response = new HttpResponseMessage(code) { Content = JsonContent.Create(new RenderJob { Id = id }, options: JsonDefaults.Options) };
         if (defect == "not-json") response.Content.Headers.ContentType = new("text/html");
         return response;
+    }
+
+    private static HttpResponseMessage Job(string id, JobStatus status, HttpStatusCode code)
+        => new(code) { Content = JsonContent.Create(new RenderJob { Id = id, Status = status }, options: JsonDefaults.Options) };
+
+    /// <summary>A response body whose connection is lost while it is read.</summary>
+    private sealed class BrokenStream : MemoryStream
+    {
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("The response ended prematurely.");
+        public override int Read(Span<byte> buffer) => throw new IOException("The response ended prematurely.");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => ValueTask.FromException<int>(new IOException("The response ended prematurely."));
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => Task.FromException<int>(new IOException("The response ended prematurely."));
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+            => Task.FromException(new IOException("The response ended prematurely."));
     }
 
     private static HttpResponseMessage Response(JobStatus status, HttpStatusCode code = HttpStatusCode.OK)

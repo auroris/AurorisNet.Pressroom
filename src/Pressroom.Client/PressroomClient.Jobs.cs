@@ -145,7 +145,15 @@ public sealed partial class PressroomClient
         }
         catch (PressroomException exception) { return new(request, null, exception); }
         catch (ArgumentException exception) { return new(request, null, new(HttpStatusCode.BadRequest, "Invalid batch request", exception.Message, null, null) { Code = "invalid_request", Retryable = false }); }
-        catch (HttpRequestException) { return new(request, null, new(HttpStatusCode.BadGateway, "HTTP transport failed", "Reconcile submitted jobs before retrying.", null, null) { Code = "transport" }); }
+        catch (HttpRequestException) { return Transport("Reconcile submitted jobs before retrying."); }
+        // A response body that breaks off while it is read.
+        catch (IOException) { return Transport("Reconcile submitted jobs before retrying."); }
+        // HttpClient.Timeout ends a request with a cancellation that the caller did not ask for.
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { return Transport("The HTTP client ended the request before a response arrived. Reconcile submitted jobs before retrying."); }
+
+        RenderManyResult Transport(string detail)
+            => new(request, null, new(HttpStatusCode.BadGateway, "HTTP transport failed", detail, null, null) { Code = "transport" });
     }
 
     private async Task<(RenderJob Job, TimeSpan? RetryAfter)> PollAsync(string id, CancellationToken token)
