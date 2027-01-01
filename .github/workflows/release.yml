@@ -72,15 +72,14 @@ jobs:
         run: |
           $playwright = ./build/Resolve-PlaywrightVersion.ps1 -Version pinned
           "playwright=$playwright" >> $env:GITHUB_OUTPUT
+
+  # The jobs up to pack run the code of the repository, its tests and its dependencies, so they can only read the
+  # repository. The signing job alone has a further right, and runs none of that code.
   build:
-    name: Package Windows x64 for IIS
+    name: Build and test Windows x64 for IIS
     needs: version
     runs-on: windows-2025
     timeout-minutes: 45
-    permissions:
-      contents: read
-      # Lets the signing step sign in to Azure with the run's GitHub token.
-      id-token: write
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
       PLAYWRIGHT_VERSION: ${{ needs.version.outputs.playwright }}
@@ -127,24 +126,106 @@ jobs:
           $manifest = Get-Content artifacts/publish/IisFolder/release-manifest.json -Raw | ConvertFrom-Json
           if ($manifest.playwrightVersion -ne $env:PLAYWRIGHT_VERSION) { throw "Expected pinned Playwright $env:PLAYWRIGHT_VERSION; packaged $($manifest.playwrightVersion)." }
 
-      # Signs Pressroom's own binaries before the ZIP is made from them. Azure trusts the main branch alone, so a dry
-      # run from another branch packages them unsigned.
-      - name: Sign the Pressroom binaries
+      - name: Keep the published application
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: application
+          path: artifacts/publish/IisFolder/
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 1
+          retention-days: 7
+          overwrite: true
+
+      - name: Pass the binaries to the signing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-binaries
+          path: |
+            artifacts/publish/IisFolder/Pressroom.Server.exe
+            artifacts/publish/IisFolder/Pressroom.*.dll
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      # These are the only tests that drive the packaged Chromium, so they run on every release, automated ones included.
+      - name: Test the packaged Windows browser
+        env:
+          PRESSROOM_RUN_BROWSER_TESTS: '1'
+          PRESSROOM_TEST_SANDBOX: 'true'
+          PRESSROOM_TEST_BROWSERS_PATH: ${{ github.workspace }}/artifacts/publish/IisFolder/browsers
+        run: |
+          dotnet test --project tests/Pressroom.Rendering.Tests -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Windows browser tests failed.' }
+          dotnet test --project tests/Pressroom.Server.Tests -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Windows jobs browser tests failed.' }
+
+  # Holds the right that signing needs, and a job with it could also ask nuget.org for a key. So it runs only the shared
+  # signing steps, and none of the code of the repository or its dependencies. Azure trusts the main branch alone, so a
+  # dry run from another branch passes the files on unsigned.
+  sign:
+    name: Sign the binaries
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      # Lets the signing step sign in to Azure with the run's GitHub token.
+      id-token: write
+    steps:
+      - name: Fetch the built binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-binaries
+          path: binaries
+
+      - name: Sign the binaries
         if: github.ref == 'refs/heads/main'
         uses: auroris/AurorisNet.Build/actions/sign@main
         with:
           files: |
-            artifacts/publish/IisFolder/Pressroom.Server.exe
-            artifacts/publish/IisFolder/Pressroom.*.dll
+            binaries/Pressroom.Server.exe
+            binaries/Pressroom.*.dll
           client-id: ${{ vars.SIGNING_CLIENT_ID }}
           tenant-id: ${{ vars.SIGNING_TENANT_ID }}
           endpoint: ${{ vars.SIGNING_ENDPOINT }}
           account: ${{ vars.SIGNING_ACCOUNT }}
           certificate-profile: ${{ vars.SIGNING_CERTIFICATE_PROFILE }}
 
+      - name: Pass the binaries on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-binaries
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  windows:
+    name: Package Windows x64 for IIS
+    needs: [version, build, sign]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the published application
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: application
+          path: artifacts/publish/IisFolder
+
+      - name: Put the signed binaries in place
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-binaries
+          path: artifacts/publish/IisFolder
+
       # A signature changes a file's bytes, so the manifest takes the signed files' sizes and hashes.
       - name: Record the signed files in the release manifest
-        if: github.ref == 'refs/heads/main'
         run: ./build/Update-ReleaseManifest.ps1 -PublishDirectory artifacts/publish/IisFolder -Files 'Pressroom.Server.exe', 'Pressroom.*.dll'
 
       - name: Package the framework-dependent ZIP
@@ -161,18 +242,6 @@ jobs:
           compression-level: 0
           retention-days: 14
           overwrite: true
-
-      # These are the only tests that drive the packaged Chromium, so they run on every release, automated ones included.
-      - name: Test the packaged Windows browser
-        env:
-          PRESSROOM_RUN_BROWSER_TESTS: '1'
-          PRESSROOM_TEST_SANDBOX: 'true'
-          PRESSROOM_TEST_BROWSERS_PATH: ${{ github.workspace }}/artifacts/publish/IisFolder/browsers
-        run: |
-          dotnet test --project tests/Pressroom.Rendering.Tests -c Release --no-build --no-restore
-          if ($LASTEXITCODE -ne 0) { throw 'Windows browser tests failed.' }
-          dotnet test --project tests/Pressroom.Server.Tests -c Release --no-build --no-restore
-          if ($LASTEXITCODE -ne 0) { throw 'Windows jobs browser tests failed.' }
 
   client:
     name: Package the .NET client with bundled contracts
@@ -274,30 +343,24 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Publish
-    needs: [version, build, client, linux]
+  pack:
+    name: Collect and check the packages
+    needs: [version, windows, client, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: write
-      id-token: write
+    outputs:
+      versions: ${{ needs.version.outputs.version }}
+      checksums: ${{ steps.files.outputs.checksums }}
+      notes: ${{ steps.notes.outputs.notes }}
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 10.0.x
-
       - name: Download the verified packages from this run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          foreach ($artifact in @('windows-install-packages', 'nuget-packages', 'linux-install-packages')) {
-            gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name $artifact --dir artifacts/release
-            if ($LASTEXITCODE -ne 0) { throw "Could not download $artifact." }
-          }
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-packages'
+          path: artifacts/release
+          merge-multiple: true
 
       - name: Check every file against its checksum
         run: |
@@ -329,16 +392,36 @@ jobs:
           if ($env:RELEASE_NOTES) { $notes = "$env:RELEASE_NOTES`n`n$notes" }
           "notes<<END_OF_NOTES`n$notes`nEND_OF_NOTES" >> $env:GITHUB_OUTPUT
 
-      # A dry run stops here: its installers and client package are the artifacts the earlier jobs kept.
-      - name: Publish
-        if: ${{ !inputs.dry-run }}
-        uses: auroris/AurorisNet.Build/actions/publish@main
+      - name: Hand the packages over to the publish job
+        id: files
+        uses: auroris/AurorisNet.Build/actions/hand-over@main
         with:
-          versions: ${{ needs.version.outputs.version }}
-          packages: artifacts/release
-          assets: |
+          files: |
+            artifacts/release/*.nupkg
+            artifacts/release/*.snupkg
             artifacts/release/*.zip
             artifacts/release/*.tar.gz
             artifacts/release/*.sha256
             artifacts/release/*.spdx.json
-          notes: ${{ steps.notes.outputs.notes }}
+
+  # Holds the rights to publish. So it runs only the shared publishing steps, on the files that the pack job handed over,
+  # and none of the code of the repository or its dependencies. A dry run ends before it, with those files as an artifact
+  # of the run.
+  publish:
+    name: Publish
+    needs: pack
+    if: ${{ !cancelled() && needs.pack.result == 'success' && !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Publish
+        uses: auroris/AurorisNet.Build/actions/publish@main
+        with:
+          versions: ${{ needs.pack.outputs.versions }}
+          checksums: ${{ needs.pack.outputs.checksums }}
+          attest: 'true'
+          notes: ${{ needs.pack.outputs.notes }}
