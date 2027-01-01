@@ -402,3 +402,12 @@ jobs:
           $env:GITHUB_REPOSITORY = 'example/example'
           $assets = @(Get-ChildItem artifacts/packages -File | Where-Object Extension -NotIn '.nupkg', '.snupkg' | ForEach-Object FullName)
           ./build/scripts/Publish-GitHubRelease.ps1 -Versions $env:VERSIONS -Packages artifacts/packages -Assets ($assets -join "`n") -Notes $env:NOTES -DryRun
+      - name: Compare the contents of the ZIP with the last release
+        run: |
+          $zip = Get-Item artifacts/packages/*-win-x64*.zip
+          $old = 'v1.6.2/Pressroom-1.6.2-win-x64-framework-dependent.zip'
+          Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$old" -OutFile old.zip
+          function Get-Entry($path) { $a = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $path)); try { $a.Entries.FullName | ForEach-Object { $_.Replace('\', '/') } | Where-Object { -not $_.EndsWith('/') } | Sort-Object } finally { $a.Dispose() } }
+          $before = @(Get-Entry old.zip); $after = @(Get-Entry $zip.FullName)
+          "Before: $($before.Count) files, $((Get-Item old.zip).Length) bytes. After: $($after.Count) files, $($zip.Length) bytes."
+          Compare-Object $before $after | Format-Table -AutoSize | Out-String -Width 200
