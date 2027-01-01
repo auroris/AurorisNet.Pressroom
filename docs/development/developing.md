@@ -309,10 +309,13 @@ an update merged since the last release is of a package that a project under `sr
 
 | Job | What it does |
 |---|---|
-| Windows package | Builds, runs the tests unless `test` is off, publishes `IisFolder`, and creates `Pressroom-<version>-win-x64-framework-dependent.zip`. Then runs the real-browser tests against the packaged browser, on every run. |
+| Windows build | Builds, runs the tests unless `test` is off, and publishes `IisFolder`. Then runs the real-browser tests against the packaged browser, on every run. |
+| Signing | Signs the Pressroom binaries on `main`. It runs no code of the repository. |
+| Windows package | Puts the signed binaries in `IisFolder`, records them in the release manifest, and creates `Pressroom-<version>-win-x64-framework-dependent.zip`. |
 | Client package | Builds and tests both targets, packs, and runs `Test-ClientPackages.ps1 -BuildOnly`. |
 | Linux package | Applies the outbound-blocking rules, runs `Build-Container.ps1` with `-TestNetworkIsolation`, creates `Pressroom-<version>-linux-x64-framework-dependent.tar.gz` from the verified folder, writes the SPDX SBOM of the verification image, and fails on a critical vulnerability in that image. |
-| Publish | Checks every file against its `.sha256` file, then tags the commit, pushes the client package to nuget.org and publishes the GitHub release. A dry run stops before this. |
+| Packages | Collects the files of the three packages, checks each against its `.sha256` file and writes the release notes. A dry run ends here. |
+| Publish | Checks the files again, tags the commit, pushes the client package to nuget.org and publishes the GitHub release. It alone holds the rights to publish, and runs no code of the repository. |
 
 Both installers use the pinned Playwright version, so one release carries one Chromium build. The
 run fails when either package's manifest names another version.
@@ -320,7 +323,7 @@ run fails when either package's manifest names another version.
 One release holds the Windows ZIP, the Linux tarball, the client `.nupkg` and `.snupkg`, a
 `.sha256` file for each of those four, and `pressroom.spdx.json`. A dry run keeps the same files
 for 14 days as the artifacts `windows-install-packages`, `linux-install-packages` and
-`nuget-packages`.
+`nuget-packages`, and all of them together for 7 days as `packages-<run id>`.
 
 When a Playwright update needs a library that the `Dockerfile` does not install, the Linux job
 fails and nothing is published. Update the apt list, then run the release again.
