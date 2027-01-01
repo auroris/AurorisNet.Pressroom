@@ -1,0 +1,404 @@
+name: Temporary release check
+
+# Packs as release.yml does and checks the files in a second job, without publishing. Removed before this branch lands.
+on:
+  push:
+    branches: [release-jobs-check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: temporary-release-check
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  version:
+    name: Choose the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      playwright: ${{ steps.playwright.outputs.playwright }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the version
+        id: version
+        uses: auroris/AurorisNet.Build/actions/version@review-fixes
+        with:
+          version: ${{ '' }}
+          bump: ${{ 'patch' }}
+          dry-run: ${{ true }}
+
+      # Both installers use the checked-in PressroomPlaywrightVersion, so one release carries the same Playwright
+      # version and matching Chromium on both platforms.
+      - name: Read the pinned Playwright version
+        id: playwright
+        run: |
+          $playwright = ./build/Resolve-PlaywrightVersion.ps1 -Version pinned
+          "playwright=$playwright" >> $env:GITHUB_OUTPUT
+
+  # The jobs up to pack run the code of the repository, its tests and its dependencies, so they can only read the
+  # repository. The signing job alone has a further right, and runs none of that code.
+  build:
+    name: Build and test Windows x64 for IIS
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      PLAYWRIGHT_VERSION: ${{ needs.version.outputs.playwright }}
+      # Cache only this workflow's dependencies, not the runner's preinstalled packages.
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            10.0.x
+            8.0.x
+          cache: true
+          cache-dependency-path: |
+            src/**/*.csproj
+            tests/**/*.csproj
+            Directory.Build.props
+            build/ClientPackage.props
+            NuGet.Config
+            global.json
+
+      - name: Restore dependencies
+        run: dotnet restore Pressroom.slnx "-p:Version=$env:RELEASE_VERSION" -p:DisableImplicitNuGetFallbackFolder=true
+
+      - name: Build
+        run: dotnet build Pressroom.slnx -c Release --no-restore "-p:Version=$env:RELEASE_VERSION" -p:ContinuousIntegrationBuild=true
+
+      - name: Run tests
+        if: ${{ false }}
+        run: dotnet test --solution Pressroom.slnx -c Release --no-build --no-restore
+
+      - name: Publish and verify the framework-dependent payload
+        run: |
+          dotnet publish src/Pressroom.Server/Pressroom.Server.csproj -c Release --no-restore `
+            -p:PublishProfile=IisFolder "-p:Version=$env:RELEASE_VERSION" `
+            -p:ContinuousIntegrationBuild=true
+          if ($LASTEXITCODE -ne 0) { throw 'Publish failed for IisFolder.' }
+          $manifest = Get-Content artifacts/publish/IisFolder/release-manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.playwrightVersion -ne $env:PLAYWRIGHT_VERSION) { throw "Expected pinned Playwright $env:PLAYWRIGHT_VERSION; packaged $($manifest.playwrightVersion)." }
+
+      - name: Keep the published application
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: application
+          path: artifacts/publish/IisFolder/
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 1
+          retention-days: 7
+          overwrite: true
+
+      - name: Pass the binaries to the signing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-binaries
+          path: |
+            artifacts/publish/IisFolder/Pressroom.Server.exe
+            artifacts/publish/IisFolder/Pressroom.*.dll
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      # These are the only tests that drive the packaged Chromium, so they run on every release, automated ones included.
+      - name: Test the packaged Windows browser
+        env:
+          PRESSROOM_RUN_BROWSER_TESTS: '1'
+          PRESSROOM_TEST_SANDBOX: 'true'
+          PRESSROOM_TEST_BROWSERS_PATH: ${{ github.workspace }}/artifacts/publish/IisFolder/browsers
+        run: |
+          dotnet test --project tests/Pressroom.Rendering.Tests -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Windows browser tests failed.' }
+          dotnet test --project tests/Pressroom.Server.Tests -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Windows jobs browser tests failed.' }
+
+  # Holds the right that signing needs, and a job with it could also ask nuget.org for a key. So it runs only the shared
+  # signing steps, and none of the code of the repository or its dependencies. Azure trusts the main branch alone, so a
+  # dry run from another branch passes the files on unsigned.
+  sign:
+    name: Sign the binaries
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch the built binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-binaries
+          path: binaries
+
+      - name: Sign the binaries
+        if: github.ref == 'refs/heads/main'
+        uses: auroris/AurorisNet.Build/actions/sign@review-fixes
+        with:
+          files: |
+            binaries/Pressroom.Server.exe
+            binaries/Pressroom.*.dll
+          client-id: ${{ vars.SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.SIGNING_TENANT_ID }}
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          account: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile: ${{ vars.SIGNING_CERTIFICATE_PROFILE }}
+
+      - name: Pass the binaries on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-binaries
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  windows:
+    name: Package Windows x64 for IIS
+    needs: [version, build, sign]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the published application
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: application
+          path: artifacts/publish/IisFolder
+
+      - name: Put the signed binaries in place
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-binaries
+          path: artifacts/publish/IisFolder
+
+      # A signature changes a file's bytes, so the manifest takes the signed files' sizes and hashes.
+      - name: Record the signed files in the release manifest
+        run: ./build/Update-ReleaseManifest.ps1 -PublishDirectory artifacts/publish/IisFolder -Files 'Pressroom.Server.exe', 'Pressroom.*.dll'
+
+      - name: Package the framework-dependent ZIP
+        run: |
+          ./build/Package-Pressroom.ps1 -PublishDirectory artifacts/publish/IisFolder `
+            -OutputDirectory artifacts/release -Version $env:RELEASE_VERSION -Variant framework-dependent
+
+      - name: Preserve release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-install-packages
+          path: artifacts/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  client:
+    name: Package the .NET client with bundled contracts
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            10.0.x
+            8.0.x
+      - name: Restore, build, and test both client targets
+        env:
+          RUN_TESTS: ${{ false }}
+        run: |
+          dotnet restore tests/Pressroom.Contracts.Tests "-p:Version=$env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Client restore failed.' }
+          dotnet build tests/Pressroom.Contracts.Tests -c Release --no-restore "-p:Version=$env:RELEASE_VERSION" -p:ContinuousIntegrationBuild=true
+          if ($LASTEXITCODE -ne 0) { throw 'Client build failed.' }
+          if ($env:RUN_TESTS -eq 'true') {
+            dotnet test --project tests/Pressroom.Contracts.Tests -c Release --no-build --no-restore
+            if ($LASTEXITCODE -ne 0) { throw 'Client tests failed.' }
+          }
+      - name: Pack
+        run: |
+          dotnet pack src/Pressroom.Client -c Release --no-build --no-restore -o artifacts/nuget "-p:Version=$env:RELEASE_VERSION" -p:ContinuousIntegrationBuild=true
+          if ($LASTEXITCODE -ne 0) { throw 'Client pack failed.' }
+      - name: Verify fresh consumers and checksum the packages
+        run: |
+          ./build/Test-ClientPackages.ps1 -BuildOnly -Feed artifacts/nuget -Version $env:RELEASE_VERSION
+          foreach ($file in Get-ChildItem artifacts/nuget -File -Include *.nupkg,*.snupkg -Recurse) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText($file.FullName + '.sha256', "$hash  $($file.Name)`n", [Text.UTF8Encoding]::new($false))
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-packages
+          path: artifacts/nuget/*
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    name: Package Linux x64 for local installation
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      PLAYWRIGHT_VERSION: ${{ needs.version.outputs.playwright }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare optional isolation on this disposable test host
+        shell: bash
+        run: |
+          docker network create --driver bridge --opt com.docker.network.bridge.name=pressroom0 --opt com.docker.network.bridge.enable_icc=false pressroom-egress-blocked
+          sudo iptables -I DOCKER-USER 1 -i pressroom0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+          sudo iptables -I INPUT 1 -i pressroom0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+          sudo ip6tables -I FORWARD 1 -i pressroom0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+          sudo ip6tables -I INPUT 1 -i pressroom0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      - name: Build and verify as an unprivileged user
+        # The runtime smoke check uses the same outbound firewall as deployment.
+        # The builder itself needs network access to restore dependencies.
+        # 'pinned' selects the same configured Playwright version as the Windows package.
+        run: |
+          ./build/Build-Container.ps1 -Version $env:RELEASE_VERSION -Image "ghcr.io/auroris/pressroom:$env:RELEASE_VERSION" -PlaywrightVersion pinned -TestNetworkIsolation
+          $manifest = Get-Content artifacts/container-publish/release-manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.playwrightVersion -ne $env:PLAYWRIGHT_VERSION) { throw "Expected pinned Playwright $env:PLAYWRIGHT_VERSION; packaged $($manifest.playwrightVersion)." }
+      - name: Package the verified Linux folder
+        run: |
+          ./build/Package-Pressroom.ps1 -PublishDirectory artifacts/container-publish -OutputDirectory artifacts/linux-release -Version $env:RELEASE_VERSION -Variant framework-dependent -RuntimeIdentifier linux-x64
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/auroris/pressroom:${{ needs.version.outputs.version }}
+          format: spdx-json
+          output-file: artifacts/linux-release/pressroom.spdx.json
+          upload-release-assets: false
+      - name: Reject critical vulnerabilities
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78
+        with:
+          image-ref: ghcr.io/auroris/pressroom:${{ needs.version.outputs.version }}
+          severity: CRITICAL
+          exit-code: '1'
+          format: table
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-install-packages
+          path: artifacts/linux-release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  pack:
+    name: Collect and check the packages
+    needs: [version, windows, client, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      versions: ${{ needs.version.outputs.version }}
+      checksums: ${{ steps.files.outputs.checksums }}
+      notes: ${{ steps.notes.outputs.notes }}
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Download the verified packages from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-packages'
+          path: artifacts/release
+          merge-multiple: true
+
+      - name: Check every file against its checksum
+        run: |
+          $checksums = @(Get-ChildItem artifacts/release -Filter '*.sha256' -File)
+          if ($checksums.Count -ne 4) { throw 'Expected checksums for both installers, the client NuGet package, and its symbols.' }
+          foreach ($checksum in $checksums) {
+            $name = $checksum.Name.Substring(0, $checksum.Name.Length - '.sha256'.Length)
+            $archive = Join-Path artifacts/release $name
+            $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ((Get-Content $checksum.FullName -Raw).Trim() -cne "$actual  $name") { throw "Checksum mismatch for $name." }
+          }
+
+      - name: Write the release notes
+        id: notes
+        env:
+          RELEASE_NOTES: ${{ 'A note.' }}
+        run: |
+          $notes = @"
+          Pressroom $env:RELEASE_VERSION, built from commit $env:GITHUB_SHA.
+
+          - Windows x64 framework-dependent ZIP for IIS or local hosting. Requires .NET 10 and the Hosting Bundle for IIS.
+          - Linux x64 framework-dependent tarball. Requires the .NET 10 ASP.NET Core runtime and the documented native libraries, fonts and sandbox policy. Run under an unprivileged user; Docker is not required on the deployment host.
+          - AurorisNet.Pressroom.Client NuGet package and symbols for .NET 8 and .NET 10, including the contracts assembly.
+
+          The server packages differ because they contain platform-specific apphosts, private Node/Playwright drivers and Chromium. Each includes fonts, deployment documentation, and a file-hash manifest. Keep configuration outside the extracted release directory and verify the accompanying SHA-256 files.
+
+          The builds passed tests and sandboxed PDF warm-up. Target-server IIS/Linux acceptance remains a deployment check; see the acceptance guides in each package. The Linux SBOM describes the container used to verify its payload. Container image publishing is a separate manual workflow.
+          "@
+          if ($env:RELEASE_NOTES) { $notes = "$env:RELEASE_NOTES`n`n$notes" }
+          "notes<<END_OF_NOTES`n$notes`nEND_OF_NOTES" >> $env:GITHUB_OUTPUT
+
+      - name: Hand the packages over to the publish job
+        id: files
+        uses: auroris/AurorisNet.Build/actions/hand-over@review-fixes
+        with:
+          files: |
+            artifacts/release/*.nupkg
+            artifacts/release/*.snupkg
+            artifacts/release/*.zip
+            artifacts/release/*.tar.gz
+            artifacts/release/*.sha256
+            artifacts/release/*.spdx.json
+
+  check:
+    needs: pack
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: auroris/AurorisNet.Build
+          ref: review-fixes
+          path: build
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ github.run_id }}
+          path: artifacts/packages
+      - env:
+          CHECKSUMS: ${{ needs.pack.outputs.checksums }}
+          VERSIONS: ${{ needs.pack.outputs.versions }}
+          NOTES: ${{ needs.pack.outputs.notes }}
+        run: |
+          ./build/scripts/Test-ReleaseFiles.ps1 -Folder artifacts/packages -Checksums $env:CHECKSUMS
+          "Versions: $env:VERSIONS"
+          "Notes: $env:NOTES"
+          $env:GITHUB_REPOSITORY = 'example/example'
+          $assets = @(Get-ChildItem artifacts/packages -File | Where-Object Extension -NotIn '.nupkg', '.snupkg' | ForEach-Object FullName)
+          ./build/scripts/Publish-GitHubRelease.ps1 -Versions $env:VERSIONS -Packages artifacts/packages -Assets ($assets -join "`n") -Notes $env:NOTES -DryRun
