@@ -1,7 +1,6 @@
 name: CI
 
-# Tests each pull request on Windows and Linux, and merges a Dependabot update that passes. An update of a package a
-# project under src references, such as Playwright, ships in the next weekly release.
+# Tests each pull request on Windows and Linux, and merges a Dependabot update that passes.
 on:
   pull_request:
   workflow_dispatch:

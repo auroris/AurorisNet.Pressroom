@@ -28,7 +28,7 @@ code works.
 | `samples/` | The bilingual sample document, its request, and an example settings file |
 | `docs/` | The administrator guides, which ship in every release |
 | `docs/development/` | This guide, the API reference, the authoring and client guides, and the design page |
-| `.github/workflows/` | `ci.yml`, `weekly-release.yml`, `release.yml` and `containers.yml` |
+| `.github/workflows/` | `ci.yml`, `release.yml` and `containers.yml` |
 
 ## Rules for changes
 
@@ -301,10 +301,7 @@ Dependabot does not watch them.
 **`ci.yml`** runs on each pull request. It builds and runs the tests on Windows and Linux, without
 the real-browser tests. It then merges a Dependabot update that passed.
 
-**`weekly-release.yml`**, named Weekly release, runs each Tuesday. It starts `release.yml` once when
-an update merged since the last release is of a package that a project under `src` references.
-
-**`release.yml`**, named Release, takes the inputs `version`, `bump`, `test`, `dry-run` and
+**`release.yml`**, named Release, is started by hand. It takes the inputs `version`, `bump`, `test`, `dry-run` and
 `notes`. A version with a suffix, such as `1.2.3-rc.1`, is a prerelease. Its jobs:
 
 | Job | What it does |
