@@ -1,7 +1,7 @@
 # .NET client
 
-`AurorisNet.Pressroom.Client` calls a running Pressroom service from a .NET 8 or .NET 10
-application. It builds the requests, validates them before sending, streams the PDF and turns
+`AurorisNet.Pressroom.Client` calls a running Pressroom service from an application on
+.NET 8, .NET 10 or .NET 11. It builds the requests, validates them before sending, streams the PDF and turns
 error responses into exceptions. Applications in other languages call the [API](api.md) with any
 HTTP client.
 

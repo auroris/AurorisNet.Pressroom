@@ -44,9 +44,10 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          # The client tests also run on .NET 8.
+          # The client tests also run on .NET 8 and .NET 11.
           dotnet-version: |
             10.0.x
+            11.0.x
             8.0.x
           cache: true
           cache-dependency-path: |
@@ -67,6 +68,12 @@ jobs:
       # for a Playwright update, and the Release workflow runs them before anything ships.
       - name: Run tests
         run: dotnet test --solution Pressroom.slnx -c Release --no-build --no-restore
+
+      # A .NET 11 application loads the client's .NET 10 build, so that build's tests run on the .NET 11 runtime too.
+      - name: Run the client tests on .NET 11
+        env:
+          DOTNET_ROLL_FORWARD: LatestMajor
+        run: dotnet test --project tests/Pressroom.Contracts.Tests -f net10.0 -c Release --no-build --no-restore
 
   # A Playwright update changes the Chromium build, which only the real-browser tests exercise. Dependabot names the
   # branch of its playwright group dependabot/nuget/playwright-..., so this job runs for that pull request, and for a
